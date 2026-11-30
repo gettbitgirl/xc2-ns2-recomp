@@ -1553,7 +1553,7 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False, packa
 GUEST_ENTRY_RE = re.compile(r'^\s*\{\s*"((?:[^"\\]|\\.)*)",\s*0x([0-9a-fA-F]+)ULL,\s*(\d+)\s*\},?\s*$')
 
 
-def write_guest_names(r, repo, install, lift):
+def write_guest_names(r, repo, install, lift, allow_path=False):
     """Write <install>/xc2_boot.names: the lift's dynsym tables, one "0x<guest VA> TAB <module> TAB <name>" line per
     exported symbol, ascending by address (the runtime binary-searches it, runtime/src/diag/symbols.cpp).
 
@@ -1593,10 +1593,22 @@ def write_guest_names(r, repo, install, lift):
     # the names stay mangled - still searchable, still better than f_<VA>.
     shown = {}
     mangled = sorted({name for _, _, name in entries if name.startswith("_Z")})
-    cxxfilt = repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe"
-    if mangled and cxxfilt.is_file():
+    demangler = None
+    demangler_flag = "--no-params"
+    for cand in (repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe", repo / "tools" / "cxxfilt" / "llvm-cxxfilt"):
+        if cand.is_file():
+            demangler = str(cand)
+            break
+    if demangler is None and allow_path:
+        if exe := shutil.which("llvm-cxxfilt"):
+            demangler = exe
+            demangler_flag = "--no-params"
+        elif exe := shutil.which("c++filt"):
+            demangler = exe
+            demangler_flag = "-p"
+    if mangled and demangler:
         try:
-            proc = subprocess.run([str(cxxfilt), "--no-params"], input="\n".join(mangled), capture_output=True,
+            proc = subprocess.run([demangler, demangler_flag], input="\n".join(mangled), capture_output=True,
                                   text=True, timeout=300)
             lines = proc.stdout.splitlines()
             if proc.returncode == 0 and len(lines) == len(mangled):
@@ -1639,7 +1651,7 @@ def step_lift_package(r, repo, install, py, jobs):
         r.log("  manifest: seeded lift from existing build/lift (legacy install)")
         manifest["lift"] = want_lift
         save_install_manifest(install, manifest, dry=r.dry)
-        write_guest_names(r, repo, install, lift)
+        write_guest_names(r, repo, install, lift, allow_path=sys.platform != "win32")
         return r.end_step("lift", started, True, "the lifted code is already there")
     if isinstance(prev_lift, dict) and prev_lift != want_lift:
         tool_changed = prev_lift.get("tool") != want_lift.get("tool")
@@ -1704,7 +1716,7 @@ def step_lift_package(r, repo, install, py, jobs):
                 return r.end_step("lift", started, False, "the lifter failed")
     manifest["lift"] = want_lift
     save_install_manifest(install, manifest, dry=r.dry)
-    write_guest_names(r, repo, install, lift)
+    write_guest_names(r, repo, install, lift, allow_path=sys.platform != "win32")
     return r.end_step("lift", started, True)
 
 
@@ -1835,6 +1847,8 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
             r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
         # The exe is kept across an upgrade; the DLLs still have to land next to it (issue #2).
         copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
+        if not (install / "xc2_boot.names").is_file():
+            write_guest_names(r, repo, install, install / "build" / "lift", allow_path=sys.platform != "win32")
         cur_dlls = [dll.name for dll in sorted(Path(rtlib.parent).glob("*.dll"))]
         if manifest.get("runtime_dlls") != cur_dlls:
             manifest["runtime_dlls"] = cur_dlls
@@ -1939,6 +1953,8 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
     if not r.dry and exe.is_file() and clear_high_entropy_va(exe):
         r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
     copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
+    if not (install / "xc2_boot.names").is_file():
+        write_guest_names(r, repo, install, lift, allow_path=sys.platform != "win32")
     finalize_m3_state(r, install)
     manifest["runtime_dlls"] = [dll.name for dll in sorted(Path(rtlib.parent).glob("*.dll"))]
     if want_link is not None:
