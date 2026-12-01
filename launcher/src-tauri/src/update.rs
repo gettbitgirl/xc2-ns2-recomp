@@ -23,6 +23,9 @@ pub const REPO: &str = match option_env!("FEFW_UPDATE_REPO") {
 /// FEFW_BUILD_ID at build time: the release tag this launcher was built for (a fork tagging its releases by commit). Any other
 /// latest release then counts as newer, as tags like that have no order.
 pub const BUILD_ID: Option<&str> = option_env!("FEFW_BUILD_ID");
+/// Optional GitHub repository hosting standalone Linux AppImage binary releases.
+/// Unset (`None`) until AppImage releases are published, making the AppImage binary check a no-op.
+pub const APPIMAGE_REPO: Option<&str> = option_env!("XC2_APPIMAGE_UPDATE_REPO");
 /// The release asset for this platform, and files a downloaded package must have.
 #[cfg(windows)]
 const PACKAGE: (&str, &str, [&str; 4]) = (".zip", "Windows", ["xc2-launcher.exe", "runtime/xc2_rt.dll", "engine/xc2_setup.py", "tools/python/python.exe"]);
@@ -50,12 +53,24 @@ pub struct Release {
 }
 
 #[derive(Serialize, Clone, Default)]
+pub struct BinaryCheck {
+    pub current: String,
+    pub latest: Option<Release>,
+    pub newer: bool,
+    /// false until a Linux AppImage release source is configured (no-op)
+    pub enabled: bool,
+}
+
+#[derive(Serialize, Clone, Default)]
 pub struct Check {
     pub current: String,
     pub latest: Option<Release>,
     pub newer: bool,
     /// false when the launcher runs in a checkout of the repository (updates come from git there)
     pub package: bool,
+    /// Separate check result for the standalone AppImage binary itself when running as an AppImage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<BinaryCheck>,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -180,7 +195,45 @@ pub fn check(current: &str, package: bool) -> Result<Check, String> {
         Some(_) => !rel.version.is_empty() && rel.version != current.trim_start_matches(['v', 'V']),
         None => matches!((parse_version(&rel.version), parse_version(current)), (Some(a), Some(b)) if a > b),
     };
-    Ok(Check { current: current.to_string(), latest: Some(rel), newer, package })
+    Ok(Check { current: current.to_string(), latest: Some(rel), newer, package, binary: None })
+}
+
+/// Checks for an updated standalone Linux AppImage binary release.
+/// Currently a no-op until standalone AppImage releases are published.
+pub fn check_appimage_binary(current: &str) -> Result<BinaryCheck, String> {
+    let _repo = APPIMAGE_REPO;
+    Ok(BinaryCheck { current: current.to_string(), latest: None, newer: false, enabled: false })
+}
+
+fn norm_tag(s: &str) -> &str {
+    s.trim().trim_start_matches(['v', 'V'])
+}
+
+/// True when `latest` differs from `installed` (or `installed` is missing/`"unknown"`).
+pub fn upstream_differs(installed: Option<&str>, latest: &str) -> bool {
+    let latest_norm = norm_tag(latest);
+    if latest_norm.is_empty() {
+        return false;
+    }
+    let cur = installed
+        .map(norm_tag)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+    match cur {
+        Some(c) => c != latest_norm,
+        None => true,
+    }
+}
+
+/// Checks the upstream release repository (`REPO`) against the installed upstream payload release version.
+pub fn check_upstream(installed: Option<&str>, has_payload: bool, package: bool) -> Result<Check, String> {
+    let rel = latest()?;
+    let newer = upstream_differs(installed, &rel.version);
+    let current = installed
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+        .map(str::to_string)
+        .unwrap_or_else(|| if has_payload { "unknown".to_string() } else { "not installed".to_string() });
+    Ok(Check { current, latest: Some(rel), newer, package, binary: None })
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -238,7 +291,7 @@ impl Run<'_> {
         let top = self.unpack(&zip, &work.join("stage"))?;
         self.cancelled()?;
         self.set("install", 0, 0, "Installing");
-        install_with_game_dir(&self.install, &self.game_dir, &top, &work.join("old"))?;
+        install_with_game_dir_version(&self.install, &self.game_dir, &top, &work.join("old"), Some(&rel.version))?;
         crate::setup::invalidate_manifest_cache();
         let _ = fs::remove_file(&zip);
         let _ = fs::remove_dir_all(work.join("stage"));
@@ -541,12 +594,20 @@ struct PayloadMarker<'a> {
     from: &'a str,
 }
 
-/// Writes `<app>/.payload` from the package's own `PAYLOAD-VERSION`. Never fails the update: without the marker the next
-/// start only treats app/ as the older side, which costs one comparison at worst - and a package that carries no version
-/// at all is recorded as `unknown`, which `version_cmp` refuses to order, so it never wins a replacement either.
-fn write_payload_marker(top: &Path, app: &Path) {
+/// Writes `<app>/.payload` from the package's own `PAYLOAD-VERSION` (or `fallback_version` when the zip omitted it).
+/// Never fails the update: without the marker the next start only treats app/ as the older side, which costs one
+/// comparison at worst - and a package that carries no version at all is recorded as `unknown`, which `version_cmp`
+/// refuses to order, so it never wins a replacement either.
+fn write_payload_marker(top: &Path, app: &Path, fallback_version: Option<&str>) {
     let raw = fs::read_to_string(top.join(crate::PAYLOAD_VERSION)).map(|t| t.trim().to_string()).unwrap_or_default();
-    let version = if raw.is_empty() { "unknown".to_string() } else { raw };
+    let fallback = fallback_version.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+    let version = if !raw.is_empty() && !raw.eq_ignore_ascii_case("unknown") {
+        raw
+    } else if let Some(v) = fallback {
+        v.to_string()
+    } else {
+        "unknown".to_string()
+    };
     let marker = PayloadMarker { version: &version, written: now_iso8601(), from: "update" };
     let body = match serde_json::to_string(&marker) {
         Ok(b) => b,
@@ -590,11 +651,15 @@ fn iso8601_utc(secs: u64) -> String {
 /// refuses to install it - so its 5 payload folders are moved into `stage/app` here; a package that already ships `app/`
 /// is used as it is. The stage is thrown away when anything fails, so a half-assembled tree never reaches the install.
 fn assemble_app(top: &Path) -> Result<PathBuf, String> {
+    assemble_app_with_version(top, None)
+}
+
+fn assemble_app_with_version(top: &Path, fallback_version: Option<&str>) -> Result<PathBuf, String> {
     let app = top.join("app");
     if crate::has_payload(&app) {
         // a package that already ships app/ carries its own marker; keep it in step with the version at the root anyway, so
         // the install never records a version the package does not have
-        write_payload_marker(top, &app);
+        write_payload_marker(top, &app, fallback_version);
         return Ok(app);
     }
     if fs::symlink_metadata(&app).is_ok() && !app.is_dir() {
@@ -623,7 +688,7 @@ fn assemble_app(top: &Path) -> Result<PathBuf, String> {
         return Err(e);
     }
     // last, and never fatal: the payload is assembled, the marker only tells the next start what it is looking at
-    write_payload_marker(top, &app);
+    write_payload_marker(top, &app, fallback_version);
     Ok(app)
 }
 
@@ -680,12 +745,22 @@ pub fn install(install: &Path, top: &Path, old: &Path) -> Result<(), String> {
 }
 
 pub fn install_with_game_dir(install: &Path, game_dir: &Path, top: &Path, old: &Path) -> Result<(), String> {
+    install_with_game_dir_version(install, game_dir, top, old, None)
+}
+
+pub(crate) fn install_with_game_dir_version(
+    install: &Path,
+    game_dir: &Path,
+    top: &Path,
+    old: &Path,
+    fallback_version: Option<&str>,
+) -> Result<(), String> {
     if old.exists() {
         fs::remove_dir_all(old).map_err(|e| format!("cannot clear {} (close any program using it): {e}", old.display()))?;
     }
     fs::create_dir_all(old).map_err(|e| format!("cannot create {}: {e}", old.display()))?;
     // the new payload as one folder: it is swapped in whole, so a half-replaced payload cannot happen
-    let staged_app = assemble_app(top)?;
+    let staged_app = assemble_app_with_version(top, fallback_version)?;
     // the package's files at the root, app/ left out (it is swapped in, not copied): the files it replaces go to old/ first,
     // and in the package's own root folders (fonts/, licenses/, ...) the files it no longer has are stale
     let mut new_files: Vec<PathBuf> = Vec::new();
@@ -1432,5 +1507,38 @@ mod tests {
         assert_eq!(iso8601_utc(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(iso8601_utc(951_782_400), "2000-02-29T00:00:00Z", "a leap day");
         assert_eq!(iso8601_utc(1_767_225_600), "2026-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn upstream_differs_detects_missing_unknown_and_different_releases() {
+        assert!(upstream_differs(None, "0.3.4"));
+        assert!(upstream_differs(Some(""), "0.3.4"));
+        assert!(upstream_differs(Some("unknown"), "0.3.4"));
+        assert!(upstream_differs(Some("0.3.3"), "0.3.4"));
+        assert!(upstream_differs(Some("0.3.5"), "0.3.4"));
+        assert!(!upstream_differs(Some("0.3.4"), "0.3.4"));
+        assert!(!upstream_differs(Some("v0.3.4"), "0.3.4"));
+        assert!(!upstream_differs(Some("0.3.4"), "v0.3.4"));
+        assert!(!upstream_differs(None, ""));
+    }
+
+    #[test]
+    fn appimage_binary_check_is_noop_when_unconfigured() {
+        let bin = check_appimage_binary("0.3.4").unwrap();
+        assert!(!bin.enabled);
+        assert!(!bin.newer);
+        assert!(bin.latest.is_none());
+        assert_eq!(bin.current, "0.3.4");
+    }
+
+    #[test]
+    fn install_records_fallback_version_when_payload_version_file_missing() {
+        let (inst, top, old) = (tmp("fb-i"), tmp("fb-t"), tmp("fb-o").join("old"));
+        for d in PAYLOAD_DIRS {
+            put(top.join(format!("{d}/file.txt")), d);
+        }
+        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        install_with_game_dir_version(&inst, &inst, &top, &old, Some("0.3.4")).unwrap();
+        assert_eq!(marker(&inst.join("app"))["version"], "0.3.4");
     }
 }

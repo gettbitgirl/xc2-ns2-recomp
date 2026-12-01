@@ -124,6 +124,27 @@ pub(crate) fn payload_python(payload: &Path) -> Option<PathBuf> {
     linux.is_file().then_some(linux)
 }
 
+/// Host-runnable Python interpreter: uses the bundled native Linux interpreter inside the AppImage before `payload`,
+/// and on non-Windows never returns a Windows `python.exe` from an unpacked upstream package.
+pub(crate) fn host_python(payload: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let exe = payload.join("tools").join("python").join("python.exe");
+        exe.is_file().then_some(exe)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(root) = appdir_root() {
+            let bundled = root.join("tools").join("python").join("bin").join("python3");
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+        let linux = payload.join("tools").join("python").join("bin").join("python3");
+        linux.is_file().then_some(linux)
+    }
+}
+
 /// Bundled tools root inside a standalone Linux AppImage (`$APPDIR/usr/share/xc2-tools`).
 pub(crate) fn appdir_root() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
@@ -233,6 +254,24 @@ fn read_app_version(app: &Path) -> Option<String> {
     let m: Marker = serde_json::from_str(text.trim()).ok()?;
     let v = m.version.trim();
     (!v.is_empty()).then(|| v.to_string())
+}
+
+/// Version of the upstream release payload currently installed under `install`, or `None` if no payload is
+/// installed or its version marker is missing/`unknown`.
+pub(crate) fn installed_payload_version(install: &Path) -> Option<String> {
+    if !payload_root(install).join("runtime").join("xc2_rt.dll").is_file() {
+        return None;
+    }
+    let usable = |v: Option<String>| -> Option<String> {
+        v.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+    };
+    let app = app_dir(install);
+    if has_payload(&app) {
+        usable(read_app_version(&app)).or_else(|| usable(read_package_version(install)))
+    } else {
+        usable(read_package_version(install))
+    }
 }
 
 /// Compares two package versions the way the markers mean them: split on `.`, take each segment's leading digits as a u32
@@ -567,7 +606,7 @@ fn import_saves(app: AppHandle, path: String) -> Result<String, String> {
     if !src.is_dir() {
         return Err(format!("{} is not a folder", src.display()));
     }
-    let account = p.game_dir.join("save").join("account");
+    let account = default_save_dir(&p.game_dir).join("account");
     let (copied, seen) = copy_saves(&account, &src)?;
     if seen == 0 {
         return Err(format!("no .sav files under {}", src.display()));
@@ -723,15 +762,20 @@ struct UpscalerFiles {
 }
 
 /// The folders the game searches (temporal_ffx.cpp, temporal_dlss.cpp, framegen_ffx.cpp): the setting's folder (a file in it counts), then
-/// `upscalers/<sub>` next to the game, next to the launcher and in the run folder.
-fn upscaler_dirs(setting: &str, sub: &str, game: &Path, exe: &Path) -> Vec<PathBuf> {
+/// `upscalers/<sub>` next to the game, next to the launcher (`launcher_dir` / `exe_dir`) and in the run folder.
+fn upscaler_dirs(setting: &str, sub: &str, game: &Path, exe: &Path, launcher_dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     let s = setting.trim();
     if !s.is_empty() {
         let p = PathBuf::from(s);
         v.push(if p.is_file() { p.parent().map(|d| d.to_path_buf()).unwrap_or(p) } else { p });
     }
-    for base in [exe.parent().map(|d| d.to_path_buf()).unwrap_or_default(), exe_dir(), game.to_path_buf()] {
+    for base in [
+        exe.parent().map(|d| d.to_path_buf()).unwrap_or_default(),
+        launcher_dir.to_path_buf(),
+        exe_dir(),
+        game.to_path_buf(),
+    ] {
         let d = base.join("upscalers").join(sub);
         if !v.contains(&d) {
             v.push(d);
@@ -765,15 +809,16 @@ fn upscaler_files(app: AppHandle, fsr_dir: String, dlss_dir: String) -> Result<U
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
     let game = game_dir_of(&cfg, &repo);
+    let launcher_dir = package_install_dir(&cfg);
     let exe = if package_tools().is_some() { game.join("xc2_boot.exe") } else { setup::exe_path(&repo) };
-    let mut fsr = upscaler_dirs(&fsr_dir, "fsr3", &game, &exe);
-    for d in upscaler_dirs(&fsr_dir, "fsr", &game, &exe) {
+    let mut fsr = upscaler_dirs(&fsr_dir, "fsr3", &game, &exe, &launcher_dir);
+    for d in upscaler_dirs(&fsr_dir, "fsr", &game, &exe, &launcher_dir) {
         if !fsr.contains(&d) {
             fsr.push(d);
         }
     }
     // Streamline: the game takes the setting's folder, else the first default folder holding sl.interposer.dll, and needs every file there
-    let sl = upscaler_dirs(&dlss_dir, "streamline", &game, &exe);
+    let sl = upscaler_dirs(&dlss_dir, "streamline", &game, &exe, &launcher_dir);
     let sl_pick: Vec<PathBuf> = if !dlss_dir.trim().is_empty() {
         sl[..1].to_vec()
     } else {
@@ -965,6 +1010,7 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     if steam::state(&exe).running && !close {
         return Err("Not added: Steam is still running.".into());
     }
+    settings::ensure_play_paths(&p.game_dir, &p)?;
     let launcher_dir = package_install_dir(&cfg);
     let game_dir = p.game_dir.clone();
     // what nxrt.ini / symlinks point the game at, for STEAM_COMPAT_MOUNTS and Flatpak Steam's sandbox
@@ -1319,8 +1365,7 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let dir = game_dir_of(&cfg, &repo);
     let payload = payload_root(&package_install_dir(&cfg));
     let tools = package_tools();
-    let py = payload_python(&payload)
-        .or_else(|| tools.as_ref().and_then(|t| t.parent().and_then(payload_python)))
+    let py = host_python(&payload)
         .or_else(|| std::env::var_os("XC2_PYTHON").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
     let script = tools
@@ -1334,11 +1379,20 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let reports = dir.join("work").join("reports");
     fs::create_dir_all(&reports).map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new(&py);
-    c.arg(&script).current_dir(&dir);
+    c.arg(&script)
+        .current_dir(&dir)
+        .env("XC2_PAYLOAD_DIR", &payload)
+        .env("NXRT_FS_SAVE_DIR", dump::game_path(&default_save_dir(&dir)));
     setup::host_env(&mut c);
     setup::tools_env(&mut c);
     #[cfg(not(windows))]
     {
+        if std::env::var_os("STEAM_COMPAT_MOUNTS").is_none() {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            if let Some(m) = play::container_mounts(&play::ini_dirs(&dir), home.as_deref()) {
+                c.env("STEAM_COMPAT_MOUNTS", m);
+            }
+        }
         if !cfg.runner.trim().is_empty() {
             c.env("XC2_RUNNER", cfg.runner.trim());
         } else if let Ok(words) = play::runner("") {
@@ -1373,10 +1427,32 @@ fn open_reports_dir(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<update::Check, String> {
-    // FEFW_LAUNCHER_PRETEND_VERSION: test the update path against the published release from an older-looking launcher
-    let current = std::env::var("FEFW_LAUNCHER_PRETEND_VERSION").ok().filter(|v| update::parse_version(v).is_some()).unwrap_or_else(|| update::BUILD_ID.map(String::from).unwrap_or_else(|| app.package_info().version.to_string()));
+    // FEFW_LAUNCHER_PRETEND_VERSION: test the update path against the published release from an older-looking launcher/payload
+    let pretend = std::env::var("FEFW_LAUNCHER_PRETEND_VERSION")
+        .ok()
+        .filter(|v| update::parse_version(v).is_some());
+    let launcher_ver = update::BUILD_ID
+        .map(String::from)
+        .unwrap_or_else(|| app.package_info().version.to_string());
     let package = package_tools().is_some();
-    tauri::async_runtime::spawn_blocking(move || update::check(&current, package)).await.map_err(|e| e.to_string())?
+    if appdir_tools().is_some() {
+        let cfg = load_config(&app);
+        let install = package_install_dir(&cfg);
+        let has_payload = payload_root(&install).join("runtime").join("xc2_rt.dll").is_file();
+        let installed = pretend.or_else(|| installed_payload_version(&install));
+        return tauri::async_runtime::spawn_blocking(move || {
+            let binary = update::check_appimage_binary(&launcher_ver)?;
+            let mut check = update::check_upstream(installed.as_deref(), has_payload, package)?;
+            check.binary = Some(binary);
+            Ok(check)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let current = pretend.unwrap_or(launcher_ver);
+    tauri::async_runtime::spawn_blocking(move || update::check(&current, package))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2141,6 +2217,53 @@ mod tests {
         assert!(!layout.migrated);
         assert!(!layout.note.is_empty(), "the reason is logged, not shown");
         assert!(root.join("tools/python/python.exe").is_file(), "the flat payload was not touched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_payload_version_reads_app_marker_or_root_version() {
+        let root = tmp_root("installed-ver");
+        assert_eq!(installed_payload_version(&root), None, "empty directory has no installed payload");
+
+        // PAYLOAD-VERSION without runtime/xc2_rt.dll must not count as installed
+        fs::write(root.join("PAYLOAD-VERSION"), b"0.3.4\n").unwrap();
+        assert_eq!(installed_payload_version(&root), None);
+
+        // Flat layout with runtime/xc2_rt.dll + PAYLOAD-VERSION
+        fs::create_dir_all(root.join("runtime")).unwrap();
+        fs::write(root.join("runtime/xc2_rt.dll"), b"rt").unwrap();
+        assert_eq!(installed_payload_version(&root).as_deref(), Some("0.3.4"));
+
+        // app/ layout: app/.payload wins over root PAYLOAD-VERSION
+        let app = app_dir(&root);
+        put_payload(&app, None);
+        put_app_marker(&app, "0.3.5");
+        assert_eq!(installed_payload_version(&root).as_deref(), Some("0.3.5"));
+
+        // app/.payload = "unknown" falls back to root PAYLOAD-VERSION
+        put_app_marker(&app, "unknown");
+        assert_eq!(installed_payload_version(&root).as_deref(), Some("0.3.4"));
+
+        // app/.payload = "unknown" with no usable root marker -> None
+        fs::remove_file(root.join("PAYLOAD-VERSION")).unwrap();
+        assert_eq!(installed_payload_version(&root), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn host_python_skips_windows_python_exe_on_non_windows() {
+        let root = tmp_root("host-py");
+        let py_dir = root.join("tools").join("python");
+        fs::create_dir_all(&py_dir).unwrap();
+        fs::write(py_dir.join("python.exe"), b"MZ").unwrap();
+        assert!(payload_python(&root).is_some(), "payload_python detects Windows payload");
+        assert!(host_python(&root).is_none(), "host_python must not pick Windows python.exe on Linux");
+
+        let bin = py_dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("python3"), b"#!/bin/sh\n").unwrap();
+        assert_eq!(host_python(&root), Some(bin.join("python3")));
         let _ = fs::remove_dir_all(&root);
     }
 }

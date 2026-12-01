@@ -295,8 +295,18 @@ fn package_command(app: &Path, dir: &Path, exe: &Path, runner_words: &[String]) 
     let (xc2_fps, present_hz) = fps_env_for_dir(dir);
     c.env("NXRT_XC2_FPS", xc2_fps)
         .env("NXRT_NVN_PRESENT_INTERVAL_HZ", present_hz);
+    let save_dir = match ini_value(dir, "fs", "save_dir") {
+        Some(v) if !v.eq_ignore_ascii_case("save") => {
+            if v.starts_with('/') {
+                crate::dump::game_path(Path::new(&v))
+            } else {
+                v
+            }
+        }
+        _ => crate::dump::game_path(&crate::default_save_dir(dir)),
+    };
     c.env("NXRT_FS_ROMFS", crate::dump::game_path(&dir.join("game").join("romfs-301")))
-        .env("NXRT_FS_SAVE_DIR", crate::dump::game_path(&crate::default_save_dir(dir)))
+        .env("NXRT_FS_SAVE_DIR", save_dir)
         .env("NXRT_NVN_SHADER_CACHE", crate::dump::game_path(&dir.join("shader_cache").join("spirv")))
         .env("NXRT_NVN_DUMP_MISSING", crate::dump::game_path(&dir.join("work").join("missing")));
     let dlc = dir.join("game").join("dlc-301");
@@ -525,7 +535,7 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
     let pkg_tools = crate::package_tools();
     let app_tools = app.join("tools");
     let tools = pkg_tools.as_deref().unwrap_or(&app_tools);
-    let Some(py) = crate::payload_python(app).or_else(|| tools.parent().and_then(crate::payload_python)) else {
+    let Some(py) = crate::host_python(app).or_else(|| tools.parent().and_then(crate::host_python)) else {
         return;
     };
     let tool = [
@@ -536,14 +546,17 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
     ]
     .into_iter()
     .find(|p| p.is_file());
-    let harness = [
+    #[cfg(windows)]
+    let harness_cands = [
         tools.join("spirv_harness").join("spirv_harness.exe"),
-        tools.join("spirv_harness").join("spirv_harness"),
         app_tools.join("spirv_harness").join("spirv_harness.exe"),
+    ];
+    #[cfg(not(windows))]
+    let harness_cands = [
+        tools.join("spirv_harness").join("spirv_harness"),
         app_tools.join("spirv_harness").join("spirv_harness"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file());
+    ];
+    let harness = harness_cands.into_iter().find(|p| p.is_file());
     let (Some(tool), Some(harness)) = (tool, harness) else {
         return;
     };
@@ -592,14 +605,18 @@ pub fn container_mounts(dirs: &[PathBuf], home: Option<&Path>) -> Option<String>
     (!out.is_empty()).then(|| out.iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":"))
 }
 
-/// The Linux folders fefw.ini in `dir` points the game at ([fs] romfs, exefs, mods, [aoc] dir; Z:/x is /x) and the run folder.
-fn ini_dirs(dir: &Path) -> Vec<PathBuf> {
+/// The Linux folders nxrt.ini in `dir` points the game at ([fs] romfs, exefs, mods, save_dir, [aoc] dir; Z:/x is /x) and the run/save folders.
+pub(crate) fn ini_dirs(dir: &Path) -> Vec<PathBuf> {
     let ini = crate::ini::Ini::parse(&std::fs::read_to_string(dir.join(crate::settings::GAME_INI)).unwrap_or_default());
-    let mut v = vec![dir.to_path_buf()];
+    let def_save = crate::default_save_dir(dir);
+    let mut v = vec![dir.to_path_buf(), def_save.clone()];
     if let Ok(c) = std::fs::canonicalize(dir) {
         v.push(c);
     }
-    for (s, k) in [("fs", "romfs"), ("fs", "exefs"), ("fs", "mods"), ("aoc", "dir")] {
+    if let Ok(c) = std::fs::canonicalize(&def_save) {
+        v.push(c);
+    }
+    for (s, k) in [("fs", "romfs"), ("fs", "exefs"), ("fs", "mods"), ("fs", "save_dir"), ("aoc", "dir")] {
         let p = ini.get(s, k).unwrap_or_default().replace('\\', "/");
         let cand = if let Some(rest) = p.strip_prefix("Z:").or_else(|| p.strip_prefix("z:")) {
             Some(PathBuf::from(rest))

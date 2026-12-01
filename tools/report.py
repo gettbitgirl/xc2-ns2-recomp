@@ -34,9 +34,20 @@ if (
     and os.path.isfile(os.path.join(os.path.dirname(_SCRIPT_PARENT), "xc2_boot.exe"))
 ):
     ROOT = os.path.dirname(_SCRIPT_PARENT)
+elif (
+    not os.path.isfile(os.path.join(_SCRIPT_PARENT, "xc2_boot.exe"))
+    and os.path.isfile(os.path.join(os.getcwd(), "xc2_boot.exe"))
+):
+    ROOT = os.getcwd()
 else:
     ROOT = _SCRIPT_PARENT
-PAYLOAD_ROOT = os.path.join(ROOT, "app") if os.path.isdir(os.path.join(ROOT, "app")) else ROOT
+_env_payload = os.environ.get("XC2_PAYLOAD_DIR", "").strip()
+if _env_payload and os.path.isdir(_env_payload):
+    PAYLOAD_ROOT = _env_payload
+elif os.path.isdir(os.path.join(ROOT, "app")):
+    PAYLOAD_ROOT = os.path.join(ROOT, "app")
+else:
+    PAYLOAD_ROOT = ROOT
 
 VUID_RE = re.compile(r"(VUID-[A-Za-z0-9_-]+|Undefined-Value-[A-Za-z]+)")
 
@@ -88,22 +99,32 @@ def read_env(path):
     return env
 
 
-def ini_language():
-    """[system] language from nxrt.ini: the game follows the console language, and the launcher hands it to the runtime
-    as an environment value because the config lookup answers AmericanEnglish for it a moment after reading the file."""
+def ini_value(want_section, want_key):
+    """Read a trimmed value from nxrt.ini under ROOT, or '' when absent."""
     try:
         text = open(os.path.join(ROOT, "nxrt.ini"), encoding="utf-8", errors="ignore").read()
     except OSError:
         return ""
     section = ""
+    target = "[%s]" % want_section
     for line in text.splitlines():
         line = line.strip()
+        if not line or line.startswith((";", "#")):
+            continue
         if line.startswith("["):
             section = line
             continue
-        if section == "[system]" and line.startswith("language") and "=" in line:
-            return line.split("=", 1)[1].strip()
+        if section == target and "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip() == want_key:
+                return v.strip()
     return ""
+
+
+def ini_language():
+    """[system] language from nxrt.ini: the game follows the console language, and the launcher hands it to the runtime
+    as an environment value because the config lookup answers AmericanEnglish for it a moment after reading the file."""
+    return ini_value("system", "language")
 
 
 def run_game(args):
@@ -135,7 +156,12 @@ def run_game(args):
     env["NXRT_LOG"] = win_path(log)
     if sys.platform != "win32":
         env.setdefault("NXRT_FS_ROMFS", win_path(os.path.join(ROOT, "romfs")))
-        env.setdefault("NXRT_FS_SAVE_DIR", win_path(os.path.join(ROOT, "save")))
+        if not env.get("NXRT_FS_SAVE_DIR", "").strip():
+            ini_save = ini_value("fs", "save_dir")
+            if ini_save and ini_save.lower() != "save":
+                env["NXRT_FS_SAVE_DIR"] = win_path(ini_save) if ini_save.startswith("/") else ini_save
+            else:
+                env["NXRT_FS_SAVE_DIR"] = win_path(os.path.join(ROOT, "save"))
         env.setdefault("NXRT_NVN_SHADER_CACHE", win_path(os.path.join(ROOT, "shader_cache", "spirv")))
         dlc = os.path.join(ROOT, "game", "dlc-301")
         if os.path.isdir(dlc):

@@ -141,15 +141,24 @@ pub fn play_paths_ok(dir: &Path, p: &Paths) -> bool {
     owned(p).iter().all(|(s, k, v)| ini.get(s, k).unwrap_or_default().replace('\\', "/") == *v)
 }
 
-/// The shipped language tables (`locales\*.ini`), from the package next to the launcher or from the checkout.
+/// The shipped language tables (`locales\*.ini`), from the package next to the launcher, in repository/, in the
+/// AppImage's bundled tools, or from the checkout.
 fn locale_sources(p: &Paths) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    };
     if p.package.is_some() {
-        // locales/ stays in the install root next to the launcher (#92 phase 2); tools/ is <install>/app/tools now, so
-        // tools.parent() no longer names the root - the launcher's own folder does
-        out.push(crate::exe_dir().join("locales"));
+        // locales/ stays in the install root or repository/ next to the payload, or bundled inside the AppImage
+        push_unique(crate::exe_dir().join("locales"));
+        push_unique(crate::exe_dir().join("repository").join("locales"));
+        if let Some(root) = crate::appdir_root() {
+            push_unique(root.join("locales"));
+        }
     }
-    out.push(p.repo.join("locales"));
+    push_unique(p.repo.join("locales"));
     out
 }
 
@@ -179,6 +188,22 @@ pub fn install_locales(dir: &Path, p: &Paths) {
     }
 }
 
+fn ensure_save_dir(ini: &mut Ini, dir: &Path, save_path: &Path) -> bool {
+    let cur_save = ini.get("fs", "save_dir").unwrap_or_default().trim().to_string();
+    let xdg_shadowed_default = cur_save.eq_ignore_ascii_case("save") && save_path != dir.join("save");
+    if cur_save.is_empty() || xdg_shadowed_default {
+        let ini_val = if save_path == dir.join("save") {
+            "save".to_string()
+        } else {
+            crate::dump::game_path(save_path)
+        };
+        let _ = fs::create_dir_all(save_path);
+        ini.set("fs", "save_dir", &ini_val);
+        return true;
+    }
+    false
+}
+
 /// Writes nxrt.ini's paths (kept: every other key, and a save folder the player chose). Used by setup and before every Play.
 pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     let path = dir.join(GAME_INI);
@@ -195,15 +220,7 @@ pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
             changed = true;
         }
     }
-    if ini.get("fs", "save_dir").unwrap_or_default().trim().is_empty() {
-        let save_path = crate::default_save_dir(dir);
-        let ini_val = if save_path == dir.join("save") {
-            "save".to_string()
-        } else {
-            crate::dump::game_path(&save_path)
-        };
-        let _ = fs::create_dir_all(&save_path);
-        ini.set("fs", "save_dir", &ini_val);
+    if ensure_save_dir(&mut ini, dir, &crate::default_save_dir(dir)) {
         changed = true;
     }
     // The game follows the console's language, so this must be a Switch code (or "auto" to follow Windows).
@@ -317,5 +334,31 @@ mod tests {
         assert_eq!(ini.get("upscale", "lock_render_size").as_deref(), Some("1"));
         assert_eq!(ini.get("xc2", "fps").as_deref(), Some("60"));
         assert_eq!(ini.get("system", "language").as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn ensure_save_dir_migrates_template_relative_save_on_xdg_layout_only() {
+        let game = tmp("save-game");
+        let xdg_save = tmp("save-xdg");
+        let want_xdg = crate::dump::game_path(&xdg_save);
+
+        // Relative "save" with matching game/save stays relative "save"
+        let mut ini = Ini::parse("[fs]\nsave_dir = save\n");
+        assert!(!ensure_save_dir(&mut ini, &game, &game.join("save")));
+        assert_eq!(ini.get("fs", "save_dir").as_deref(), Some("save"));
+
+        // Template-seeded "save" when default save lives in XDG data dir is rewritten to XDG save
+        assert!(ensure_save_dir(&mut ini, &game, &xdg_save));
+        assert_eq!(ini.get("fs", "save_dir").as_deref(), Some(want_xdg.as_str()));
+
+        // Empty save_dir is also populated
+        let mut empty = Ini::parse("[fs]\nsave_dir =\n");
+        assert!(ensure_save_dir(&mut empty, &game, &xdg_save));
+        assert_eq!(ini.get("fs", "save_dir").as_deref(), Some(want_xdg.as_str()));
+
+        // Custom user-chosen save folder is never overwritten
+        let mut custom = Ini::parse("[fs]\nsave_dir = Z:/custom/saves\n");
+        assert!(!ensure_save_dir(&mut custom, &game, &xdg_save));
+        assert_eq!(custom.get("fs", "save_dir").as_deref(), Some("Z:/custom/saves"));
     }
 }
