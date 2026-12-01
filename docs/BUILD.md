@@ -261,13 +261,13 @@ On x86_64 Linux, `tools/build/make_linux_package.py` cross-compiles
 
 **Build-host tools** (not bundled into the player package): `clang-cl`, `lld-link`, `llvm-lib`, `llvm-mt`,
 `llvm-rc`, `llvm-nm`, `xwin`, `nasm`, `cmake`, `ninja`, `dotnet` (10.0), `node`/`npm`, `cargo`/`rustc`,
-`patch`, `patchelf`, `spirv-val`, `fuse2`, and WebKitGTK 4.1 / GTK 3 dev headers.
+`patch`, `patchelf`, `spirv-val`, `c++filt`, `fuse2`, and WebKitGTK 4.1 / GTK 3 dev headers.
 
 ```bash
 python3 tools/build/make_linux_package.py
 ```
 
-The player package bundles Linux `tools/python`, `tools/build/zig`, `tools/spirv_harness`, and `tools/spirv-val`,
+The player package bundles Linux `tools/python`, `tools/build/zig`, `tools/spirv_harness`, `tools/spirv-val`, and `tools/cxxfilt`,
 while `xc2_boot.exe` + `xc2_rt.dll` continue to target Windows x64 and run through Proton (`umu-run` or Steam
 Proton) or Wine.
 

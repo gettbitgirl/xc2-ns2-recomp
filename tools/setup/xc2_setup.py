@@ -1564,6 +1564,50 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False, packa
 GUEST_ENTRY_RE = re.compile(r'^\s*\{\s*"((?:[^"\\]|\\.)*)",\s*0x([0-9a-fA-F]+)ULL,\s*(\d+)\s*\},?\s*$')
 
 
+def _is_pe_executable(path):
+    """Return True when path begins with a Windows PE/MZ header."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def _find_demangler(repo, allow_path=False):
+    """Locate a C++ symbol demangler and its parameter-omitting flag, preferring bundled native tools."""
+    tools_dirs = _tools_dirs(repo)
+    if sys.platform == "win32":
+        for tdir in tools_dirs:
+            for name, flag in (
+                ("llvm-cxxfilt.exe", "--no-params"),
+                ("llvm-cxxfilt", "--no-params"),
+                ("c++filt.exe", "-p"),
+            ):
+                cand = tdir / "cxxfilt" / name
+                if cand.is_file():
+                    return str(cand), flag
+        if allow_path:
+            for name, flag in (("llvm-cxxfilt", "--no-params"), ("c++filt", "-p")):
+                if exe := shutil.which(name):
+                    return exe, flag
+        return None, None
+
+    for tdir in tools_dirs:
+        for name, flag in (("llvm-cxxfilt", "--no-params"), ("c++filt", "-p")):
+            cand = tdir / "cxxfilt" / name
+            if cand.is_file():
+                return str(cand), flag
+    for tdir in tools_dirs:
+        cand = tdir / "cxxfilt" / "llvm-cxxfilt.exe"
+        if cand.is_file() and not _is_pe_executable(cand):
+            return str(cand), "--no-params"
+    if allow_path:
+        for name, flag in (("llvm-cxxfilt", "--no-params"), ("c++filt", "-p")):
+            if exe := shutil.which(name):
+                return exe, flag
+    return None, None
+
+
 def write_guest_names(r, repo, install, lift, allow_path=False):
     """Write <install>/xc2_boot.names: the lift's dynsym tables, one "0x<guest VA> TAB <module> TAB <name>" line per
     exported symbol, ascending by address (the runtime binary-searches it, runtime/src/diag/symbols.cpp).
@@ -1599,25 +1643,14 @@ def write_guest_names(r, repo, install, lift, allow_path=False):
         r.log("  guest names: no dynsym entries under %s (a dump will show f_<VA>)" % lift)
         return 0
     entries.sort()
-    # Demangle in one batch, exactly as tools/build/guest-symbols.ps1 does on a checkout: llvm-cxxfilt --no-params keeps
-    # "movie::MediaDecoder::Stop" and drops the parameter list, which is what a dump line has room for. Without the tool
-    # the names stay mangled - still searchable, still better than f_<VA>.
+    # Demangle in one batch, exactly as tools/build/guest-symbols.ps1 does on a checkout: llvm-cxxfilt --no-params
+    # (or GNU c++filt -p) keeps "movie::MediaDecoder::Stop" and drops the parameter list, which is what a dump line
+    # has room for. Without the tool the names stay mangled - still searchable, still better than f_<VA>.
     shown = {}
     mangled = sorted({name for _, _, name in entries if name.startswith("_Z")})
-    demangler = None
-    demangler_flag = "--no-params"
-    for cand in (repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe", repo / "tools" / "cxxfilt" / "llvm-cxxfilt"):
-        if cand.is_file():
-            demangler = str(cand)
-            break
-    if demangler is None and allow_path:
-        if exe := shutil.which("llvm-cxxfilt"):
-            demangler = exe
-            demangler_flag = "--no-params"
-        elif exe := shutil.which("c++filt"):
-            demangler = exe
-            demangler_flag = "-p"
+    demangler, demangler_flag = _find_demangler(repo, allow_path=allow_path)
     if mangled and demangler:
+        tool_name = Path(demangler).name
         try:
             proc = subprocess.run([demangler, demangler_flag], input="\n".join(mangled), capture_output=True,
                                   text=True, timeout=300)
@@ -1625,12 +1658,12 @@ def write_guest_names(r, repo, install, lift, allow_path=False):
             if proc.returncode == 0 and len(lines) == len(mangled):
                 shown = dict(zip(mangled, (x.strip() for x in lines)))
             else:
-                r.log("  guest names: llvm-cxxfilt answered %d lines for %d names; keeping mangled"
-                      % (len(lines), len(mangled)))
+                r.log("  guest names: %s answered %d lines for %d names; keeping mangled"
+                      % (tool_name, len(lines), len(mangled)))
         except (OSError, subprocess.SubprocessError) as e:
-            r.log("  guest names: llvm-cxxfilt failed (%s); keeping mangled" % e)
+            r.log("  guest names: %s failed (%s); keeping mangled" % (tool_name, e))
     elif mangled:
-        r.log("  guest names: no tools/cxxfilt/llvm-cxxfilt.exe; keeping mangled names")
+        r.log("  guest names: no tools/cxxfilt demangler; keeping mangled names")
     if r.dry:
         return len(entries)
     dest = install / "xc2_boot.names"

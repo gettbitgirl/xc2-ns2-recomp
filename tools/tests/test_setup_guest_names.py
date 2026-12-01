@@ -8,10 +8,13 @@ The format and the ordering are a contract with the runtime (it binary-searches 
 game's, so the file is generated on the player's machine and never shipped.
 """
 import importlib.util
+import os
 import pathlib
 import shutil
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SETUP = ROOT / "tools" / "setup" / "xc2_setup.py"
@@ -56,8 +59,13 @@ class GuestNamesTest(unittest.TestCase):
         self.lift = self.install / "build" / "lift"
         self.repo.mkdir(parents=True)
         self.install.mkdir(parents=True)
+        self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
+        self._env_patch.start()
+        os.environ.pop("XC2_TOOLS_DIR", None)
+        os.environ.pop("APPDIR", None)
 
     def tearDown(self):
+        self._env_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def read(self):
@@ -132,6 +140,79 @@ class GuestNamesTest(unittest.TestCase):
         runner = Runner()
         self.assertEqual(self.setup.write_guest_names(runner, self.repo, self.install, self.lift), 1)
         self.assertIn("movie::MediaDecoder::Stop", self.read()[0])
+
+    def test_finds_bundled_cppfilt_via_xc2_tools_dir(self):
+        if sys.platform == "win32":
+            self.skipTest("Linux/macOS c++filt discovery test")
+        module_file(self.lift, "subsdk0", [(0x760001BE70, "_ZN5movie12MediaDecoder4StopEv")])
+        pe_exe = self.repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe"
+        pe_exe.parent.mkdir(parents=True)
+        pe_exe.write_bytes(b"MZ\x90\x00")
+
+        tools_dir = self.tmp / "appimage-tools"
+        cppfilt = tools_dir / "cxxfilt" / "c++filt"
+        cppfilt.parent.mkdir(parents=True)
+        cppfilt.write_bytes(b"stub")
+        os.environ["XC2_TOOLS_DIR"] = str(tools_dir)
+
+        seen = {}
+
+        class Proc:
+            returncode = 0
+            stdout = "movie::MediaDecoder::Stop\n"
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = argv
+            seen["input"] = kwargs.get("input")
+            return Proc()
+
+        real = self.setup.subprocess.run
+        self.setup.subprocess.run = fake_run
+        try:
+            self.assertEqual(self.setup.write_guest_names(Runner(), self.repo, self.install, self.lift), 1)
+        finally:
+            self.setup.subprocess.run = real
+        self.assertEqual(seen["argv"], [str(cppfilt), "-p"])
+        self.assertEqual(seen["input"], "_ZN5movie12MediaDecoder4StopEv")
+        self.assertEqual(self.read()[0], "0x000000760001be70\tsubsdk0\tmovie::MediaDecoder::Stop")
+
+    def test_skips_windows_pe_exe_on_non_windows(self):
+        if sys.platform == "win32":
+            self.skipTest("Non-Windows PE skip test")
+        module_file(self.lift, "subsdk0", [(0x760001BE70, "_ZN5movie12MediaDecoder4StopEv")])
+        pe_exe = self.repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe"
+        pe_exe.parent.mkdir(parents=True)
+        pe_exe.write_bytes(b"MZ\x90\x00")
+
+        called = []
+        real = self.setup.subprocess.run
+        self.setup.subprocess.run = lambda *a, **kw: called.append(a)
+        runner = Runner()
+        try:
+            self.assertEqual(
+                self.setup.write_guest_names(runner, self.repo, self.install, self.lift, allow_path=False), 1
+            )
+        finally:
+            self.setup.subprocess.run = real
+        self.assertEqual(called, [])
+        self.assertEqual(self.read()[0], "0x000000760001be70\tsubsdk0\t_ZN5movie12MediaDecoder4StopEv")
+        self.assertTrue(any("keeping mangled" in line for line in runner.lines))
+
+    def test_demangles_with_bundled_cppfilt(self):
+        if sys.platform == "win32":
+            self.skipTest("Linux c++filt test")
+        tool = shutil.which("c++filt")
+        if not tool:
+            self.skipTest("no c++filt on PATH")
+        tools_dir = self.tmp / "appimage-tools"
+        dest = tools_dir / "cxxfilt"
+        dest.mkdir(parents=True)
+        shutil.copy2(tool, dest / "c++filt")
+        os.environ["XC2_TOOLS_DIR"] = str(tools_dir)
+        module_file(self.lift, "subsdk0", [(0x760001BE70, "_ZN5movie12MediaDecoder4StopEv")])
+        runner = Runner()
+        self.assertEqual(self.setup.write_guest_names(runner, self.repo, self.install, self.lift), 1)
+        self.assertEqual(self.read()[0], "0x000000760001be70\tsubsdk0\tmovie::MediaDecoder::Stop")
 
 
 if __name__ == "__main__":

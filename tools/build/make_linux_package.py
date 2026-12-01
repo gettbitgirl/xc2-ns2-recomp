@@ -13,7 +13,7 @@ payload (`XC2-package-dist-*.zip`) under `$XDG_DATA_HOME/xc2-ns2-recomp`
 (`~/.local/share/xc2-ns2-recomp`).
 
 Build host prerequisites (checked upfront; only required at build time):
-    cargo/rustc, node/npm, dotnet, patch, patchelf, spirv-val, fuse2, gtk/webkit2gtk.
+    cargo/rustc, node/npm, dotnet, patch, patchelf, spirv-val, c++filt, fuse2, gtk/webkit2gtk.
 """
 import argparse
 import hashlib
@@ -131,6 +131,7 @@ def require_tools(env):
         "npm",
         "cargo",
         "spirv-val",
+        "c++filt",
     ]
     missing = [t for t in needed if not shutil.which(t, path=env.get("PATH"))]
     if missing:
@@ -303,6 +304,55 @@ def copy_spirv_val(out_dir, env):
     say(f"  ok    spirv-val + {len(copied_libs)} SPIRV-Tools lib(s) -> {dst_dir}")
 
 
+def copy_cxxfilt(out_dir, env):
+    """Bundle GNU binutils c++filt and its private binutils shared libraries into tools/cxxfilt/."""
+    src = Path(shutil.which("c++filt", path=env.get("PATH")) or "")
+    if not src.is_file():
+        raise RuntimeError("c++filt not found on PATH")
+    dst_dir = out_dir / "tools" / "cxxfilt"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_bin = dst_dir / "c++filt"
+    shutil.copy2(src, dst_bin)
+    os.chmod(dst_bin, 0o755)
+
+    priv_prefixes = ("libbfd", "libsframe", "libctf", "libiberty", "libopcodes")
+    ldd = run(["ldd", str(src)], env=env, capture=True)
+    copied_libs = []
+    for line in ldd.stdout.splitlines():
+        if "=>" not in line:
+            continue
+        left, right = line.split("=>", 1)
+        soname = left.strip()
+        target = right.strip().split(" ")[0]
+        if soname.startswith(priv_prefixes) and target.startswith("/") and Path(target).is_file():
+            dst_lib = dst_dir / Path(target).name
+            shutil.copy2(target, dst_lib)
+            os.chmod(dst_lib, 0o755)
+            copied_libs.append(dst_lib)
+            need_path = dst_dir / soname
+            if not need_path.exists():
+                os.symlink(dst_lib.name, need_path)
+
+    run(["patchelf", "--set-rpath", "$ORIGIN", str(dst_bin)], env=env)
+    for lib in copied_libs:
+        run(["patchelf", "--set-rpath", "$ORIGIN", str(lib)], env=env)
+
+    gpl = ROOT / "LICENSE"
+    if not gpl.is_file():
+        raise RuntimeError(f"missing {gpl}")
+    head = (
+        "c++filt - part of GNU Binutils, https://www.gnu.org/software/binutils/\n"
+        "Copyright (C) Free Software Foundation, Inc. Licensed under the GNU General Public License v3 or later.\n"
+        "Redistributed with its private binutils shared libraries so setup can demangle\n"
+        "C++ guest symbol names into xc2_boot.names without requiring binutils installed.\n"
+        "The full licence text follows.\n\n"
+        + "-" * 80
+        + "\n\n"
+    )
+    (dst_dir / "LICENSE.txt").write_text(head + gpl.read_text(encoding="utf-8"), encoding="utf-8")
+    say(f"  ok    c++filt + {len(copied_libs)} binutils lib(s) -> {dst_dir}")
+
+
 def bundle_python(out_dir, env):
     dl = CACHE / "downloads"
     py_tgz = download(PYTHON_STANDALONE_URL, dl / "python-standalone-3.13.18-linux-x64.tar.gz", PYTHON_STANDALONE_SHA256)
@@ -399,7 +449,7 @@ def assemble_appimage(env, appimage, harness_dir):
     tools_root = appdir / "usr" / "share" / "xc2-tools"
     tools_root.mkdir(parents=True, exist_ok=True)
 
-    # 1. Bundled native Linux tools (Python, Zig, spirv_harness, spirv-val)
+    # 1. Bundled native Linux tools (Python, Zig, spirv_harness, spirv-val, c++filt)
     bundle_python(tools_root, env)
     bundle_zig(tools_root)
 
@@ -407,6 +457,7 @@ def assemble_appimage(env, appimage, harness_dir):
     shutil.copytree(harness_dir, har_out, ignore=shutil.ignore_patterns("*.pdb"))
     os.chmod(har_out / "spirv_harness", 0o755)
     copy_spirv_val(tools_root, env)
+    copy_cxxfilt(tools_root, env)
 
     # 2. Engine + support scripts + licences + optional shipped locales
     (tools_root / "engine").mkdir(parents=True, exist_ok=True)
@@ -443,6 +494,7 @@ def assemble_appimage(env, appimage, harness_dir):
         "  tools/python         Python 3.13.18 (PSF) with capstone, lz4, zstandard, nxrecomp\n"
         "  tools/spirv_harness  Ryujinx's shader translator (MIT) on self-contained .NET 10\n"
         "  tools/spirv-val      SPIRV-Tools validator (Apache-2.0)\n"
+        "  tools/cxxfilt        GNU binutils c++filt (GPL-3.0-or-later): demangles the lift's symbol names\n"
         "  tools/build/zig      Zig 0.17.0 (MIT) + bundled LLVM/lld/libc++ (Apache-2.0 WITH LLVM-exception)\n\n"
         "Runtime DLLs and recomp sources are fetched from GitHub Releases into\n"
         "$XDG_DATA_HOME/xc2-ns2-recomp (~/.local/share/xc2-ns2-recomp).\n"
@@ -483,6 +535,7 @@ def verify_linux_appimage(appimage_path, env):
             "tools/build/zig/zig",
             "tools/spirv_harness/spirv_harness",
             "tools/spirv-val/spirv-val",
+            "tools/cxxfilt/c++filt",
             "tools/report.py",
             "tools/shader-cache/build_cache.py",
             "tools/shader/patch_ds_samplers.py",
@@ -493,7 +546,7 @@ def verify_linux_appimage(appimage_path, env):
             p = tools_root / rel
             if not p.is_file():
                 raise RuntimeError(f"AppImage verification failed: missing usr/share/xc2-tools/{rel}")
-        for exe in ("tools/python/bin/python3", "tools/build/zig/zig", "tools/spirv_harness/spirv_harness", "tools/spirv-val/spirv-val"):
+        for exe in ("tools/python/bin/python3", "tools/build/zig/zig", "tools/spirv_harness/spirv_harness", "tools/spirv-val/spirv-val", "tools/cxxfilt/c++filt"):
             if not os.access(tools_root / exe, os.X_OK):
                 raise RuntimeError(f"AppImage verification failed: {exe} is not executable")
 
@@ -505,6 +558,18 @@ def verify_linux_appimage(appimage_path, env):
         py = tools_root / "tools" / "python" / "bin" / "python3"
         run([str(py), "-c", "import capstone, lz4.block, zstandard, nxrecomp; print('py ok')"], env=clean_env)
         run([str(tools_root / "tools" / "spirv-val" / "spirv-val"), "--version"], env=clean_env)
+        cxx_res = subprocess.run(
+            [str(tools_root / "tools" / "cxxfilt" / "c++filt"), "-p"],
+            input="_ZN5movie12MediaDecoder4StopEv\n",
+            env=clean_env,
+            capture_output=True,
+            text=True,
+        )
+        if cxx_res.returncode != 0 or cxx_res.stdout.strip() != "movie::MediaDecoder::Stop":
+            raise RuntimeError(
+                f"c++filt smoke test failed (rc={cxx_res.returncode}): {cxx_res.stdout!r} {cxx_res.stderr!r}"
+            )
+        say("  ok    c++filt demangle check")
         har_res = run([str(tools_root / "tools" / "spirv_harness" / "spirv_harness"), "--help"], env=clean_env, check=False, capture=True)
         if har_res.returncode not in (0, 2) or "usage: spirv_harness" not in (har_res.stdout or ""):
             raise RuntimeError(f"spirv_harness smoke test failed (rc={har_res.returncode}): {har_res.stdout}")
