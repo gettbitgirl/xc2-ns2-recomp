@@ -296,7 +296,7 @@ fn package_command(app: &Path, dir: &Path, exe: &Path, runner_words: &[String]) 
     c.env("NXRT_XC2_FPS", xc2_fps)
         .env("NXRT_NVN_PRESENT_INTERVAL_HZ", present_hz);
     c.env("NXRT_FS_ROMFS", crate::dump::game_path(&dir.join("game").join("romfs-301")))
-        .env("NXRT_FS_SAVE_DIR", crate::dump::game_path(&dir.join("save")))
+        .env("NXRT_FS_SAVE_DIR", crate::dump::game_path(&crate::default_save_dir(dir)))
         .env("NXRT_NVN_SHADER_CACHE", crate::dump::game_path(&dir.join("shader_cache").join("spirv")))
         .env("NXRT_NVN_DUMP_MISSING", crate::dump::game_path(&dir.join("work").join("missing")));
     let dlc = dir.join("game").join("dlc-301");
@@ -522,16 +522,28 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
     if !some {
         return;
     }
-    // the tools ship in the payload root (app/tools); the cache they fill stays in the install root (dir/shader_cache)
-    let Some(py) = crate::payload_python(app) else {
+    let pkg_tools = crate::package_tools();
+    let app_tools = app.join("tools");
+    let tools = pkg_tools.as_deref().unwrap_or(&app_tools);
+    let Some(py) = crate::payload_python(app).or_else(|| tools.parent().and_then(crate::payload_python)) else {
         return;
     };
-    let tool = [app.join("tools").join("shader").join("cache").join("build_cache.py"), app.join("tools").join("shader-cache").join("build_cache.py")]
-        .into_iter()
-        .find(|p| p.is_file());
-    let harness = [app.join("tools").join("spirv_harness").join("spirv_harness.exe"), app.join("tools").join("spirv_harness").join("spirv_harness")]
-        .into_iter()
-        .find(|p| p.is_file());
+    let tool = [
+        tools.join("shader").join("cache").join("build_cache.py"),
+        tools.join("shader-cache").join("build_cache.py"),
+        app_tools.join("shader").join("cache").join("build_cache.py"),
+        app_tools.join("shader-cache").join("build_cache.py"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    let harness = [
+        tools.join("spirv_harness").join("spirv_harness.exe"),
+        tools.join("spirv_harness").join("spirv_harness"),
+        app_tools.join("spirv_harness").join("spirv_harness.exe"),
+        app_tools.join("spirv_harness").join("spirv_harness"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
     let (Some(tool), Some(harness)) = (tool, harness) else {
         return;
     };
@@ -539,6 +551,7 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
     let _ = std::fs::create_dir_all(&logs);
     let mut c = Command::new(py);
     crate::setup::host_env(&mut c);
+    crate::setup::tools_env(&mut c);
     c.arg(tool)
         .arg("--blocks")
         .arg(&missing)

@@ -269,6 +269,10 @@ export const zh = {
     'setup.doneMsg': '构建完成，可以开始游玩。',
     'setup.pausedMsg': '已暂停。再次开始构建会从停下的地方继续。',
     'setup.firstRunHint': '首次构建需要约 10 分钟，重新编译游戏代码是最大的一步；还需要约 30 GB 空闲空间。之后的运行只重做有变化的部分。',
+    'setup.payloadMissingTitle': '需要下载运行时与重编译文件',
+    'setup.payloadMissingBody': '此 AppImage 需要先从 GitHub 最新版本下载运行时与重编译文件才能开始构建。默认情况下，仓库文件位于 ~/.local/share/xc2-ns2-recomp/repository，运行目录位于 ~/.local/share/xc2-ns2-recomp/run，存档位于 ~/.local/share/xc2-ns2-recomp/save。',
+    'setup.payloadFetchBtn': '下载发行版文件',
+    'setup.payloadNoRelease': '未在 GitHub 上找到可下载的发行版压缩包。',
 
     // ----- 设置 -----
     'settings.title': '设置',

@@ -361,7 +361,7 @@ def prepare_patched_exefs(r, repo, install):
     """
     vanilla = install / "exefs"
     mods_dir = install / "mods"
-    patch_mod = repo / "tools" / "mods" / "exefs_patch.py"
+    patch_mod = _first_tool_path(repo, ("mods", "exefs_patch.py")) or (repo / "tools" / "mods" / "exefs_patch.py")
     patched_dir = install / "build" / "exefs-patched"
     applied_file = install / "build" / "m3_applied.json"
     if not vanilla.is_dir() or not mods_dir.is_dir() or not patch_mod.is_file():
@@ -541,41 +541,53 @@ ZIG_FLAGS = ["-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-w", "-fno-e
 _CPU_VARIANTS = {}
 
 
+def _tools_dirs(repo):
+    """Tool directories to probe: XC2_TOOLS_DIR (or AppImage usr/share/xc2-tools/tools) first, then repo/tools."""
+    dirs = []
+    env_dir = os.environ.get("XC2_TOOLS_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        if p.is_dir():
+            dirs.append(p)
+    appdir = os.environ.get("APPDIR", "").strip()
+    if appdir:
+        p = Path(appdir) / "usr" / "share" / "xc2-tools" / "tools"
+        if p.is_dir() and p not in dirs:
+            dirs.append(p)
+    repo_tools = Path(repo) / "tools"
+    if repo_tools not in dirs:
+        dirs.append(repo_tools)
+    return dirs
+
+
+def _first_tool_path(repo, *candidates):
+    """Return the first existing file or directory across _tools_dirs(repo) for any relative path tuple."""
+    for tdir in _tools_dirs(repo):
+        for rel in candidates:
+            cand = tdir.joinpath(*rel)
+            if cand.exists():
+                return cand
+    return None
+
+
 def payload_python_path(repo):
     """Bundled Python interpreter in a release package (Windows or Linux), else None."""
-    repo = Path(repo)
-    for cand in (repo / "tools" / "python" / "python.exe", repo / "tools" / "python" / "bin" / "python3"):
-        if cand.is_file():
-            return cand
-    return None
+    return _first_tool_path(repo, ("python", "python.exe"), ("python", "bin", "python3"))
 
 
 def payload_zig_path(repo):
     """Bundled Zig toolchain in a release package (Windows or Linux), else None."""
-    repo = Path(repo)
-    for cand in (repo / "tools" / "build" / "zig" / "zig.exe", repo / "tools" / "build" / "zig" / "zig"):
-        if cand.is_file():
-            return cand
-    return None
+    return _first_tool_path(repo, ("build", "zig", "zig.exe"), ("build", "zig", "zig"))
 
 
 def payload_harness_path(repo):
     """Bundled spirv_harness binary in a release package (Windows or Linux), else None."""
-    repo = Path(repo)
-    for cand in (repo / "tools" / "spirv_harness" / "spirv_harness.exe",
-                 repo / "tools" / "spirv_harness" / "spirv_harness"):
-        if cand.is_file():
-            return cand
-    return None
+    return _first_tool_path(repo, ("spirv_harness", "spirv_harness.exe"), ("spirv_harness", "spirv_harness"))
 
 
 def payload_spirv_val_path(repo):
     """Bundled spirv-val binary in a release package (Windows or Linux), else None."""
-    repo = Path(repo)
-    for cand in (repo / "tools" / "spirv-val" / "spirv-val.exe", repo / "tools" / "spirv-val" / "spirv-val"):
-        if cand.is_file():
-            return cand
-    return None
+    return _first_tool_path(repo, ("spirv-val", "spirv-val.exe"), ("spirv-val", "spirv-val"))
 
 
 def win_path(p):
@@ -1237,11 +1249,11 @@ def lift_inputs_hash(repo, exefs_dir):
     """Per-module + lifter tool content hashes for step_lift_package."""
     repo = Path(repo)
     exefs_dir = Path(exefs_dir)
-    nx_roots = [
-        repo / "tools" / "python" / "Lib" / "site-packages" / "nxrecomp",
-        *sorted((repo / "tools" / "python" / "lib").glob("python*/site-packages/nxrecomp")),
-        repo / "third_party" / "nxrecomp" / "recomp" / "nxrecomp",
-    ]
+    nx_roots = []
+    for tdir in _tools_dirs(repo):
+        nx_roots.append(tdir / "python" / "Lib" / "site-packages" / "nxrecomp")
+        nx_roots.extend(sorted((tdir / "python" / "lib").glob("python*/site-packages/nxrecomp")))
+    nx_roots.append(repo / "third_party" / "nxrecomp" / "recomp" / "nxrecomp")
     nx_pairs = []
     for root in nx_roots:
         if root.is_dir():
@@ -1290,8 +1302,8 @@ def shader_inputs_hash(repo, install):
     repo = Path(repo)
     install = Path(install)
     pairs = []
-    hdir = repo / "tools" / "spirv_harness"
-    if hdir.is_dir():
+    hdir = _first_tool_path(repo, ("spirv_harness",))
+    if hdir is not None and hdir.is_dir():
         # Include all top-level translator binaries/config (Spv.Generator.dll, AmpereDecoder.dll, Gommon.dll,
         # Ryujinx*.dll, spirv_harness.dll/.exe/.json) while ignoring debug-symbol .pdb files.
         for f in sorted(hdir.iterdir()):
@@ -1302,13 +1314,12 @@ def shader_inputs_hash(repo, install):
                 continue
             if n.endswith((".dll", ".exe", ".json", ".so", ".a")) or f.name == "spirv_harness":
                 pairs.append(("harness/" + f.name, f))
-    for sdir in (repo / "tools" / "shader-cache", repo / "tools" / "shader" / "cache"):
-        if sdir.is_dir():
-            for f in sorted(sdir.glob("*.py")):
-                pairs.append(("shader-cache/" + f.name, f))
-            break
-    patch_ds = repo / "tools" / "shader" / "patch_ds_samplers.py"
-    if patch_ds.is_file():
+    sdir = _first_tool_path(repo, ("shader-cache",), ("shader", "cache"))
+    if sdir is not None and sdir.is_dir():
+        for f in sorted(sdir.glob("*.py")):
+            pairs.append(("shader-cache/" + f.name, f))
+    patch_ds = _first_tool_path(repo, ("shader", "patch_ds_samplers.py"))
+    if patch_ds is not None and patch_ds.is_file():
         pairs.append(("shader/patch_ds_samplers.py", patch_ds))
     payload = {
         "ard": file_fingerprint_fast(install / "romfs" / "bf2.ard"),
@@ -1946,7 +1957,7 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
         rsp.write_text("".join('"%s"\n' % o for o in objs), encoding="ascii")
     # Skip generating xc2_boot.pdb (469 MB) since sweep_leftovers deletes it right after link.
     argv = ([str(zig), "c++", "-target", "x86_64-windows-gnu", "-O1", "-w", "-fno-exceptions", "-fno-rtti",
-             "-Wl,--strip-debug", "-DXC2_MODULES_7", "@" + str(rsp), str(stub),
+             "-Wl,--subsystem,windows", "-Wl,--strip-debug", "-DXC2_MODULES_7", "@" + str(rsp), str(stub),
              "-I" + str(inc), "-I" + str(stub.parent), str(rtlib), "-o", str(exe)])
     if r.run(argv) != 0:
         return r.end_step("link", started, False, "the exe did not link")
@@ -2216,7 +2227,7 @@ def step_ingest(r, repo, install, nup, dump, exefs_in, romfs_in):
     # app/ migration has already moved (issue #92 phase 2). The spawn failure used to surface as "is zstandard
     # installed?", a message that sends the player after the wrong problem.
     py = PYTHON_EXE or resolve_python(repo)
-    extract = repo / "tools" / "analysis" / "nup_extract.py"
+    extract = _first_tool_path(repo, ("analysis", "nup_extract.py")) or (repo / "tools" / "analysis" / "nup_extract.py")
     if nup:
         if r.run([py, extract, "--nup", nup, "--pkg", "0", "--part", "exefs", "--out", exefs]) != 0:
             return r.end_step("ingest", started, False, "the exefs could not be unpacked (is zstandard installed?)")
@@ -2358,7 +2369,7 @@ def step_shaders_package(r, repo, install, py, jobs):
             prefill_stamp.write_text(json.dumps(sig), encoding="utf-8")
         return r.end_step("shaders", started, True, "the shader cache is already there")
     if not scanned or need_refresh:
-        tool = first_file(repo / "tools" / "shader" / "cache" / "build_cache.py", repo / "tools" / "shader-cache" / "build_cache.py")
+        tool = _first_tool_path(repo, ("shader", "cache", "build_cache.py"), ("shader-cache", "build_cache.py")) or (repo / "tools" / "shader-cache" / "build_cache.py")
         ard = install / "romfs" / "bf2.ard"
         if not tool.is_file():
             return r.end_step("shaders", started, False, "the package has no tools/shader-cache/build_cache.py")
@@ -2405,9 +2416,9 @@ def step_shaders_package(r, repo, install, py, jobs):
     tsv = install / "build" / "shader-cache" / "files.tsv"
     ard = install / "romfs" / "bf2.ard"
     if not programs.is_file() and ard.is_file() and tsv.is_file():
-        ext_tool = first_file(repo / "tools" / "shader" / "cache" / "extract_embedded.py",
-                              repo / "tools" / "shader-cache" / "extract_embedded.py")
-        if ext_tool.is_file():
+        ext_tool = _first_tool_path(repo, ("shader", "cache", "extract_embedded.py"),
+                                    ("shader-cache", "extract_embedded.py"))
+        if ext_tool is not None and ext_tool.is_file():
             n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
             r.log("  extracting paired shader programs list for pipeline prewarming...")
             r.run([str(py), str(ext_tool), "--ard", str(ard), "--tsv", str(tsv),
@@ -2722,7 +2733,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0, r
         prefilled.write_text("0 collected: nothing was missing\n", encoding="utf-8")
         return ""
     n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
-    rc = r.run([str(py), str(first_file(repo / "tools" / "shader" / "cache" / "build_cache.py", repo / "tools" / "shader-cache" / "build_cache.py")), "--blocks", str(missing),
+    build_tool = _first_tool_path(repo, ("shader", "cache", "build_cache.py"), ("shader-cache", "build_cache.py")) or (repo / "tools" / "shader-cache" / "build_cache.py")
+    rc = r.run([str(py), str(build_tool), "--blocks", str(missing),
                 "--cache", str(spirv), "--harness", str(harness), "--jobs", str(n), "--no-val"], cwd=repo,
                on_line=shader_progress(r))
     if rc != 0:
@@ -2740,7 +2752,7 @@ def retype_ds_samplers(r, repo, py, spirv, log):
     background come out untextured. The old flow needed a second full play session to get these lines; the prefill
     run produces them, so the first launch is already correct.
     """
-    patch = repo / "tools" / "shader" / "patch_ds_samplers.py"
+    patch = _first_tool_path(repo, ("shader", "patch_ds_samplers.py")) or (repo / "tools" / "shader" / "patch_ds_samplers.py")
     if not patch.is_file():
         r.log("  prefill: no tools/shader/patch_ds_samplers.py in the package; stencil samplers stay as they are")
         return
@@ -2786,6 +2798,15 @@ def step_done_package(r, repo, install):
         unshadowed = unshadow_ini(install)
         if unshadowed:
             r.log("  nxrt.ini: dropped " + ", ".join(unshadowed) + " (the F1 page owns those; see #57 / #73)")
+        src_fonts = (repo.parent if repo.name.lower() == "app" else repo) / "fonts"
+        dst_fonts = install / "fonts"
+        if src_fonts.is_dir() and src_fonts.resolve() != dst_fonts.resolve():
+            dst_fonts.mkdir(parents=True, exist_ok=True)
+            for font in src_fonts.iterdir():
+                if font.is_file():
+                    dst = dst_fonts / font.name
+                    if not dst.is_file() or dst.stat().st_size != font.stat().st_size:
+                        shutil.copy2(font, dst)
     game = install / "game"
     if not r.dry:
         game.mkdir(parents=True, exist_ok=True)

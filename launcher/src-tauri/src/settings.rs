@@ -196,8 +196,14 @@ pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
         }
     }
     if ini.get("fs", "save_dir").unwrap_or_default().trim().is_empty() {
-        let _ = fs::create_dir_all(dir.join("save"));
-        ini.set("fs", "save_dir", "save"); // relative to the run folder
+        let save_path = crate::default_save_dir(dir);
+        let ini_val = if save_path == dir.join("save") {
+            "save".to_string()
+        } else {
+            crate::dump::game_path(&save_path)
+        };
+        let _ = fs::create_dir_all(&save_path);
+        ini.set("fs", "save_dir", &ini_val);
         changed = true;
     }
     // The game follows the console's language, so this must be a Switch code (or "auto" to follow Windows).

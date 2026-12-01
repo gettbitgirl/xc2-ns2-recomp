@@ -1,7 +1,8 @@
 import { listen } from '@tauri-apps/api/event';
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
-import { checkText, dumpText, stepTitle, toolText, toolHint } from '../rusttext.js';
+import { checkText, dumpText, stepTitle, toolText, toolHint, updText } from '../rusttext.js';
+import { upd, checkNow } from '../update.js';
 
 // one listener for the session; the page being shown sets the handler
 let nupHandler = null;
@@ -60,6 +61,38 @@ function toolsHtml(tools) {
 }
 
 
+function payloadCardHtml(repoDir, gameDir, defaultRepo, defaultGame) {
+  const st = upd.status || { state: 'idle' };
+  const running = st.state === 'running';
+  const pct = st.total ? Math.min(100, Math.floor((100 * st.done) / st.total)) : 0;
+  return `
+    <div class="card" id="payload-card">
+      <h2>${icon('download')}${esc(t('setup.payloadMissingTitle'))}</h2>
+      <div class="stack">
+        <p class="dim">${esc(t('setup.payloadMissingBody'))}</p>
+        <div class="stack">
+          <label class="dim" for="repo-dir">${esc(t('settings.repoDir.label'))}</label>
+          <div class="row">
+            <input type="text" id="repo-dir" spellcheck="false" placeholder="${esc(defaultRepo)}" value="${esc(repoDir)}" ${running ? 'disabled' : ''} />
+            <button class="btn" id="browse-repo" ${running ? 'disabled' : ''}>${icon('folder-open')}${esc(t('common.browse'))}</button>
+          </div>
+          <label class="dim" for="game-dir">${esc(t('settings.gameDir.label'))}</label>
+          <div class="row">
+            <input type="text" id="game-dir" spellcheck="false" placeholder="${esc(defaultGame)}" value="${esc(gameDir)}" ${running ? 'disabled' : ''} />
+            <button class="btn" id="browse-game" ${running ? 'disabled' : ''}>${icon('folder-open')}${esc(t('common.browse'))}</button>
+          </div>
+        </div>
+        ${running ? `<p class="dim">${esc(st.message ? updText({ message: st.message }) : '')}</p><progress max="100" ${st.total ? `value="${pct}"` : ''}></progress>` : ''}
+        ${st.state === 'error' ? `<div class="banner danger">${icon('circle-x')}<div>${esc(st.message)}</div></div>` : ''}
+        <div class="row">
+          ${running
+            ? `<button class="btn" id="payload-cancel">${icon('circle-x')}${esc(t('common.cancel'))}</button>`
+            : `<button class="btn primary" id="payload-fetch" ${upd.checking ? 'disabled' : ''}>${icon('download')}${esc(upd.checking ? t('about.checking') : t('setup.payloadFetchBtn'))}</button>`}
+        </div>
+      </div>
+    </div>`;
+}
+
 function stepsHtml(s) {
   const p = s.progress;
   const running = p.state === 'running';
@@ -102,15 +135,20 @@ function stepsHtml(s) {
 }
 
 export async function render(el, ctx) {
-  const [cfg, ov] = await Promise.all([api('get_config'), api('get_overview')]);
+  let [cfg, ov] = await Promise.all([api('get_config'), api('get_overview')]);
   let path = cfg.dump_dir || '';
   let saved = path;
+  let repoDir = cfg.repo_dir || ov.install_dir || '';
+  let gameDir = cfg.game_dir || ov.game_dir || '';
+  const defaultRepo = ov.install_dir || '';
+  const defaultGame = ov.game_dir || '';
   let report = null;
   let status = null;
   let log = [];
   let nupBusy = false;
   let nupProgress = null;
   const refresh = async () => {
+    [cfg, ov] = await Promise.all([api('get_config'), api('get_overview')]);
     report = path && ov.repo_ok ? await api('validate_dump', { path }) : null;
     status = ov.repo_ok ? await api('setup_status') : null;
     if (status) log = status.log.slice();
@@ -182,7 +220,8 @@ export async function render(el, ctx) {
         ${!status.cpu_problem && status.cpu_note ? `<div class="banner info" id="cpu-note">${icon('info')}<div><strong>${esc(t('setup.cpuCompat'))}</strong> ${esc(status.cpu_note)}</div></div>` : ''}
 
         ${status.package ? '' : toolsHtml(status.tools)}
-        ${ok && saved === path ? stepsHtml(status) : ''}
+        ${status.package && !status.payload_ready ? payloadCardHtml(repoDir, gameDir, defaultRepo, defaultGame) : ''}
+        ${ok && saved === path && (!status.package || status.payload_ready) ? stepsHtml(status) : ''}
 
         <div class="card">
           <h2>${icon('terminal')}${esc(t('setup.log'))}</h2>
@@ -233,6 +272,54 @@ export async function render(el, ctx) {
       }
     });
     bindSteps();
+    const saveFolders = async () => {
+      const rIn = el.querySelector('#repo-dir');
+      const gIn = el.querySelector('#game-dir');
+      if (rIn) repoDir = rIn.value.trim();
+      if (gIn) gameDir = gIn.value.trim();
+      const next = {
+        ...cfg,
+        repo_dir: repoDir === defaultRepo ? '' : repoDir,
+        game_dir: gameDir === defaultGame ? '' : gameDir,
+      };
+      await api('save_config', { config: next });
+      await refresh();
+    };
+    el.querySelector('#repo-dir')?.addEventListener('change', () => saveFolders().then(draw).catch((e) => toast(errText(e), 'error')));
+    el.querySelector('#game-dir')?.addEventListener('change', () => saveFolders().then(draw).catch((e) => toast(errText(e), 'error')));
+    el.querySelector('#browse-repo')?.addEventListener('click', async () => {
+      const picked = await api('pick_folder', { title: t('settings.repoDir.label'), start: repoDir || null });
+      if (picked) {
+        repoDir = picked;
+        await saveFolders().catch((e) => toast(errText(e), 'error'));
+        draw();
+      }
+    });
+    el.querySelector('#browse-game')?.addEventListener('click', async () => {
+      const picked = await api('pick_folder', { title: t('settings.gameDir.label'), start: gameDir || null });
+      if (picked) {
+        gameDir = picked;
+        await saveFolders().catch((e) => toast(errText(e), 'error'));
+        draw();
+      }
+    });
+    el.querySelector('#payload-fetch')?.addEventListener('click', async () => {
+      try {
+        await saveFolders();
+        if (!upd.check?.latest?.asset_url) await checkNow();
+        const rel = upd.check?.latest;
+        if (!rel || !rel.asset_url) {
+          toast(upd.err || t('setup.payloadNoRelease'), 'error');
+          draw();
+          return;
+        }
+        await api('start_update', { release: rel });
+        draw();
+      } catch (e) {
+        toast(errText(e), 'error');
+      }
+    });
+    el.querySelector('#payload-cancel')?.addEventListener('click', () => api('cancel_update').catch(() => {}));
   }
 
   nupHandler = (p) => {
@@ -271,5 +358,18 @@ export async function render(el, ctx) {
       draw();
     }
   });
+  const onUpdate = async () => {
+    if (!status || status.payload_ready) return;
+    if (upd.status?.state === 'done') {
+      await refresh();
+      draw();
+      return;
+    }
+    const card = el.querySelector('#payload-card');
+    if (card) {
+      draw();
+    }
+  };
+  upd.listeners.add(onUpdate);
   draw();
 }

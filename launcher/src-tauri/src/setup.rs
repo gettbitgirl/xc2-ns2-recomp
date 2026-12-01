@@ -185,6 +185,7 @@ fn package_build_ok(p: &Paths) -> bool {
         cmd.args(["--cpu", v]);
     }
     quiet(&mut cmd);
+    tools_env(&mut cmd);
     let ok = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     *BUILD_CHECK.lock().unwrap() = Some((key, ok));
     ok
@@ -366,6 +367,12 @@ fn mcpu_for_setup() -> Option<&'static str> {
 }
 
 fn engine_script_for_repo(repo: &Path) -> PathBuf {
+    if let Some(root) = crate::appdir_root() {
+        let bundled = root.join("engine").join("xc2_setup.py");
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
     let in_repo = repo.join("engine").join("xc2_setup.py");
     if in_repo.is_file() {
         return in_repo;
@@ -405,6 +412,7 @@ fn run_manifest_check(py: &Path, engine: &Path, repo: &Path, game_dir: &Path, se
         cmd.arg("--seed-legacy");
     }
     quiet(&mut cmd);
+    tools_env(&mut cmd);
     let out = cmd.stdin(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
@@ -417,7 +425,7 @@ pub fn check_package_manifest_readonly(install: &Path, game_dir: &Path) -> Optio
     // the payload lives in <install>/app once the install has been migrated; --repo must name that folder, or the engine
     // reads a checkout instead of the package (#92 phase 2)
     let app = crate::payload_root(install);
-    let tools = app.join("tools");
+    let tools = crate::package_tools().unwrap_or_else(|| app.join("tools"));
     let py = package_python(&tools);
     let engine = engine_script_for_repo(&app);
     if !py.is_file() || !engine.is_file() {
@@ -533,6 +541,14 @@ pub(crate) fn appimage_fixes(vars: &[(String, String)]) -> Vec<(String, Option<S
         }
     }
     out
+}
+
+/// Exposes the AppImage's bundled Linux tools directory to `xc2_setup.py` and helper scripts after `host_env`
+/// strips the AppImage mount variables.
+pub(crate) fn tools_env(cmd: &mut Command) {
+    if let Some(tools) = crate::appdir_tools() {
+        cmd.env("XC2_TOOLS_DIR", tools);
+    }
 }
 
 pub(crate) fn quiet(cmd: &mut Command) {
@@ -1051,6 +1067,12 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
 /// `repo` is the payload root: <install>/app in a migrated package, the install root in one from before #92 phase 2, the
 /// checkout in a checkout. The engine is in <payload>/engine/ for a package and in tools/setup/ in a checkout.
 fn engine_script(repo: &Path) -> PathBuf {
+    if let Some(root) = crate::appdir_root() {
+        let bundled = root.join("engine").join("xc2_setup.py");
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
     let in_payload = repo.join("engine").join("xc2_setup.py");
     if in_payload.is_file() {
         return in_payload;
@@ -1079,6 +1101,7 @@ fn run_steps(r: &Runner, p: &Paths, _jobs: usize, runner: &str) -> Result<bool, 
     }
     let mut c = Command::new(p.python());
     host_env(&mut c);
+    tools_env(&mut c);
     c.arg("-u")
         .arg(&engine)
         .arg("--repo")

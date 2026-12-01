@@ -272,6 +272,10 @@ export const en = {
     'setup.doneMsg': 'Setup finished. Press Play.',
     'setup.pausedMsg': 'Paused. Set up continues where it stopped.',
     'setup.firstRunHint': 'The first build takes about ten minutes, with the recompile of the game code as the biggest step, and needs about 30 GB free. Later runs only redo what changed.',
+    'setup.payloadMissingTitle': 'Runtime and recomp files needed',
+    'setup.payloadMissingBody': 'This AppImage needs the runtime and recomp files from the latest GitHub release before setup can run. By default, repository files go in ~/.local/share/xc2-ns2-recomp/repository, run files in ~/.local/share/xc2-ns2-recomp/run, and saves in ~/.local/share/xc2-ns2-recomp/save.',
+    'setup.payloadFetchBtn': 'Download release files',
+    'setup.payloadNoRelease': 'Could not find a downloadable release package on GitHub.',
 
     // ----- settings -----
     'settings.title': 'Settings',

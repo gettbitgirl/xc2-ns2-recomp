@@ -28,10 +28,11 @@ pub const BUILD_ID: Option<&str> = option_env!("FEFW_BUILD_ID");
 const PACKAGE: (&str, &str, [&str; 4]) = (".zip", "Windows", ["xc2-launcher.exe", "runtime/xc2_rt.dll", "engine/xc2_setup.py", "tools/python/python.exe"]);
 #[cfg(not(windows))]
 const PACKAGE: (&str, &str, [&str; 4]) =
-    ("-linux-x64.tar.gz", "Linux", ["xc2-launcher.AppImage", "runtime/xc2_rt.dll", "engine/xc2_setup.py", "tools/python/bin/python3"]);
+    (".zip", "Linux", ["runtime/xc2_rt.dll", "runtime/xc2_rt.lib", "engine/xc2_setup.py", "xc2/src/xc2_stub.cpp"]);
 const AGENT: &str = "xc2-launcher";
 const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
-const TAR: &str = if cfg!(windows) { "tar.exe" } else { "tar" };
+#[cfg(windows)]
+const TAR: &str = "tar.exe";
 /// The launcher's working folder inside the install folder: downloads, the unpacked package, the previous version's files.
 const WORK: &str = "update";
 
@@ -243,10 +244,15 @@ impl Run<'_> {
         let _ = fs::remove_dir_all(work.join("stage"));
         self.set("check", 0, 0, "Checking whether the game has to be built again");
         let (rebuild, reason) = rebuild_needed(&self.install, &self.game_dir);
+        let message = if crate::appdir_tools().is_some() {
+            format!("Version {} is installed.", rel.version)
+        } else {
+            format!("Version {} is installed. Restart the launcher to use it.", rel.version)
+        };
         let st = Status {
             state: "done".into(),
             phase: "done".into(),
-            message: format!("Version {} is installed. Restart the launcher to use it.", rel.version),
+            message,
             version: rel.version.clone(),
             rebuild,
             rebuild_reason: reason,
@@ -313,14 +319,30 @@ impl Run<'_> {
             fs::remove_dir_all(stage).map_err(|e| format!("cannot clear {}: {e}", stage.display()))?;
         }
         fs::create_dir_all(stage).map_err(|e| format!("cannot create {}: {e}", stage.display()))?;
-        let mut c = Command::new(system_tool(TAR));
-        // -m: do not restore the file times. The files only need to be there; a zip with a time the file system cannot hold
-        // ("Can't restore time: Invalid argument", seen on some Windows setups) must not fail the whole update.
-        c.arg("-xmf").arg(zip).arg("-C").arg(stage);
-        crate::setup::quiet(&mut c);
-        let out = c.stdin(Stdio::null()).output().map_err(|e| format!("cannot run {TAR}: {e}"))?;
-        if !out.status.success() && !only_time_errors(&String::from_utf8_lossy(&out.stderr)) {
-            return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        #[cfg(windows)]
+        {
+            let mut c = Command::new(system_tool(TAR));
+            // -m: do not restore the file times. The files only need to be there; a zip with a time the file system cannot hold
+            // ("Can't restore time: Invalid argument", seen on some Windows setups) must not fail the whole update.
+            c.arg("-xmf").arg(zip).arg("-C").arg(stage);
+            crate::setup::quiet(&mut c);
+            let out = c.stdin(Stdio::null()).output().map_err(|e| format!("cannot run {TAR}: {e}"))?;
+            if !out.status.success() && !only_time_errors(&String::from_utf8_lossy(&out.stderr)) {
+                return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let py = crate::appdir_tools()
+                .and_then(|t| t.parent().and_then(crate::payload_python))
+                .unwrap_or_else(|| PathBuf::from("python3"));
+            let mut c = Command::new(&py);
+            c.arg("-m").arg("zipfile").arg("-e").arg(zip).arg(stage);
+            crate::setup::quiet(&mut c);
+            let out = c.stdin(Stdio::null()).output().map_err(|e| format!("cannot run {}: {e}", py.display()))?;
+            if !out.status.success() {
+                return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
         }
         let top = if stage.join(PACKAGE.2[0]).is_file() {
             stage.to_path_buf()
@@ -569,7 +591,7 @@ fn iso8601_utc(secs: u64) -> String {
 /// is used as it is. The stage is thrown away when anything fails, so a half-assembled tree never reaches the install.
 fn assemble_app(top: &Path) -> Result<PathBuf, String> {
     let app = top.join("app");
-    if crate::payload_python(&app).is_some() {
+    if crate::has_payload(&app) {
         // a package that already ships app/ carries its own marker; keep it in step with the version at the root anyway, so
         // the install never records a version the package does not have
         write_payload_marker(top, &app);
@@ -589,7 +611,7 @@ fn assemble_app(top: &Path) -> Result<PathBuf, String> {
             rename_retry(&src, &app.join(name)).map_err(|e| format!("cannot move {} into {}: {e}", src.display(), app.display()))?;
             moved.push(name);
         }
-        if moved.is_empty() && crate::payload_python(&app).is_none() {
+        if moved.is_empty() && !crate::has_payload(&app) {
             return Err(format!("the package has no payload to install (no {} under {})", PAYLOAD_DIRS.join("/, "), top.display()));
         }
         Ok(())
@@ -674,6 +696,11 @@ pub fn install_with_game_dir(install: &Path, game_dir: &Path, top: &Path, old: &
         // app/ is swapped in whole, and the 5 payload folders are inside it by now (a flat copy left over from before the
         // migration is not installed over again either)
         if plain.eq_ignore_ascii_case("app") || is_payload_dir(&e.file_name()) {
+            continue;
+        }
+        // A standalone Linux AppImage fetches the Windows release zip only for runtime/ and recomp sources; skip the
+        // Windows launcher executable so it does not clutter ~/.local/share/xc2-ns2-recomp.
+        if crate::appdir_tools().is_some() && plain.eq_ignore_ascii_case("xc2-launcher.exe") {
             continue;
         }
         if !e.path().is_dir() {

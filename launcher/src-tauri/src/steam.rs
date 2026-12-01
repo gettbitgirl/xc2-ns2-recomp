@@ -283,16 +283,12 @@ pub fn xc2_launch_options(existing: &str, script: &Path) -> String {
     parts.join(" ")
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\"'\"'"))
-}
-
 /// Writes `<game_dir>/steam-run.sh` (0755) for Steam `LaunchOptions` (`"<dir>/steam-run.sh" %command%`).
-/// Sets `launch.env`, `nxrt.ini` overrides, `Z:/...` paths, `STEAM_COMPAT_MOUNTS`, runs Steam's `%command%`
-/// (with `--exefs ... --link host --gfx window`), and runs post-exit `fill_missing_shaders`.
+/// Sets `launch.env`, `STEAM_COMPAT_MOUNTS`, per-run log path, and invokes Steam's `%command%`
+/// (with `--exefs ... --link host --gfx window --log ...`) from `<game_dir>`, where `nxrt.ini` provides the paths.
 pub fn write_steam_run_script(
     p: &crate::setup::Paths,
-    launcher_dir: &Path,
+    _launcher_dir: &Path,
     reads: &[PathBuf],
 ) -> Result<PathBuf, String> {
     let dir = &p.game_dir;
@@ -311,70 +307,30 @@ pub fn write_steam_run_script(
     out.push_str("set -u\n");
     out.push_str("DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n");
     out.push_str("cd \"$DIR\" || exit 1\n\n");
-    out.push_str("if [ -s \"$DIR/app/runtime/xc2_rt.dll\" ]; then\n");
-    out.push_str("  if [ ! -e \"$DIR/xc2_rt.dll\" ] || [ \"$DIR/app/runtime/xc2_rt.dll\" -nt \"$DIR/xc2_rt.dll\" ]; then\n");
-    out.push_str("    cp -f \"$DIR/app/runtime/xc2_rt.dll\" \"$DIR/xc2_rt.dll\" 2>/dev/null || true\n");
-    out.push_str("  fi\n");
-    out.push_str("fi\n\n");
     out.push_str("rm -f \"$DIR/shader_cache/spirv.preload.pack\" \"$DIR/shader_cache/spirv.preload.pack.new\"\n\n");
     out.push_str("if [ -f \"$DIR/launch.env\" ]; then\n");
     out.push_str("  while IFS='=' read -r k v; do\n");
-    out.push_str("    case \"$k\" in ''|'#'*) continue ;; esac\n");
     out.push_str("    k=\"${k%${k##*[![:space:]]}}\"\n");
     out.push_str("    k=\"${k#${k%%[![:space:]]*}}\"\n");
-    out.push_str("    [ -n \"$k\" ] && export \"$k=$v\"\n");
+    out.push_str("    case \"$k\" in\n");
+    out.push_str("      ''|'#'*) continue ;;\n");
+    out.push_str("      NXRT_XC2_FPS|NXRT_NVN_PRESENT_INTERVAL_HZ) [ -f \"$DIR/nxrt.ini\" ] && continue ;;\n");
+    out.push_str("    esac\n");
+    out.push_str("    export \"$k=$v\"\n");
     out.push_str("  done < \"$DIR/launch.env\"\n");
     out.push_str("fi\n\n");
-    out.push_str("ini_val() {\n");
-    out.push_str("  awk -v sec=\"[$1]\" -v key=\"$2\" '\n");
-    out.push_str("    /^[[:space:]]*\\[/ { in_s = ($0 ~ \"^[[:space:]]*\\\\[\" substr(sec,2,length(sec)-2) \"\\\\]\"); next }\n");
-    out.push_str("    in_s && $0 ~ \"^[[:space:]]*\" key \"[[:space:]]*=\" {\n");
-    out.push_str("      sub(/^[^=]*=[[:space:]]*/, \"\"); sub(/[[:space:]]*$/, \"\"); print; exit\n");
-    out.push_str("    }' \"$DIR/nxrt.ini\" 2>/dev/null\n");
-    out.push_str("}\n\n");
-    out.push_str("if [ -f \"$DIR/nxrt.ini\" ]; then\n");
-    out.push_str("  LANG_VAL=\"$(ini_val system language)\"\n");
-    out.push_str("  [ -n \"$LANG_VAL\" ] && export NXRT_SYSTEM_LANGUAGE=\"$LANG_VAL\"\n");
-    out.push_str("  FPS_VAL=\"$(ini_val xc2 fps)\"\n");
-    out.push_str("  case \"$FPS_VAL\" in\n");
-    out.push_str("    0|30) export NXRT_XC2_FPS=0 NXRT_NVN_PRESENT_INTERVAL_HZ=30 ;;\n");
-    out.push_str("    *) if [ -n \"$FPS_VAL\" ] && [ \"$FPS_VAL\" -ge 31 ] 2>/dev/null && [ \"$FPS_VAL\" -le 240 ] 2>/dev/null; then\n");
-    out.push_str("         export NXRT_XC2_FPS=\"$FPS_VAL\" NXRT_NVN_PRESENT_INTERVAL_HZ=\"$FPS_VAL\"\n");
-    out.push_str("       else\n");
-    out.push_str("         export NXRT_XC2_FPS=60 NXRT_NVN_PRESENT_INTERVAL_HZ=60\n");
-    out.push_str("       fi ;;\n");
-    out.push_str("  esac\n");
-    out.push_str("fi\n\n");
-    out.push_str("mkdir -p \"$DIR/work/logs\" \"$DIR/work/missing\" \"$DIR/save\"\n");
+    out.push_str("mkdir -p \"$DIR/work/logs\"\n");
     out.push_str("STAMP=\"$(date +%s)\"\n");
     out.push_str("LOG_POSIX=\"$DIR/work/logs/play-$STAMP.log\"\n");
     out.push_str("export NXRT_LOG=\"Z:$LOG_POSIX\"\n");
-    out.push_str("export NXRT_INI=\"Z:$DIR/nxrt.ini\"\n");
-    out.push_str("export NXRT_FS_ROMFS=\"Z:$DIR/game/romfs-301\"\n");
-    out.push_str("export NXRT_FS_SAVE_DIR=\"Z:$DIR/save\"\n");
-    out.push_str("export NXRT_NVN_SHADER_CACHE=\"Z:$DIR/shader_cache/spirv\"\n");
-    out.push_str("export NXRT_NVN_DUMP_MISSING=\"Z:$DIR/work/missing\"\n");
-    out.push_str("[ -d \"$DIR/game/dlc-301\" ] && export NXRT_AOC_DIR=\"Z:$DIR/game/dlc-301\"\n");
-    out.push_str(&format!("export NXRT_LAUNCHER_DIR={}\n", sh_quote(&crate::dump::game_path(launcher_dir))));
     if !mounts.is_empty() {
-        out.push_str(&format!("export STEAM_COMPAT_MOUNTS=\"${{STEAM_COMPAT_MOUNTS:-{}}}\"\n", mounts));
+        out.push_str(&format!("export STEAM_COMPAT_MOUNTS=\"${{STEAM_COMPAT_MOUNTS:+$STEAM_COMPAT_MOUNTS:}}{}\"\n", mounts));
     }
     out.push_str("EXEFS=\"$DIR/exefs\"\n");
     out.push_str("if [ -f \"$DIR/build/exefs-patched/m3_state.json\" ] && [ -f \"$DIR/build/exefs-patched/main\" ]; then\n");
     out.push_str("  EXEFS=\"$DIR/build/exefs-patched\"\n");
     out.push_str("fi\n\n");
-    out.push_str("\"$@\" --exefs \"Z:$EXEFS\" --link host --gfx window --log \"$NXRT_LOG\" 2>\"$DIR/work/logs/play-$STAMP.err.txt\"\n");
-    out.push_str("RC=$?\n\n");
-    out.push_str("if [ -d \"$DIR/work/missing\" ] && find \"$DIR/work/missing\" -maxdepth 1 -name 'code_*.bin' -print -quit 2>/dev/null | grep -q .; then\n");
-    out.push_str("  PY=\"$DIR/app/tools/python/bin/python3\"\n");
-    out.push_str("  TOOL=\"$DIR/app/tools/shader-cache/build_cache.py\"\n");
-    out.push_str("  [ -f \"$TOOL\" ] || TOOL=\"$DIR/app/tools/shader/cache/build_cache.py\"\n");
-    out.push_str("  HARNESS=\"$DIR/app/tools/spirv_harness/spirv_harness\"\n");
-    out.push_str("  if [ -x \"$PY\" ] && [ -f \"$TOOL\" ] && [ -x \"$HARNESS\" ]; then\n");
-    out.push_str("    \"$PY\" \"$TOOL\" --blocks \"$DIR/work/missing\" --cache \"$DIR/shader_cache/spirv\" --harness \"$HARNESS\" --no-val --jobs 4 >\"$DIR/work/logs/fill-cache.log\" 2>&1 || true\n");
-    out.push_str("  fi\n");
-    out.push_str("fi\n");
-    out.push_str("exit \"$RC\"\n");
+    out.push_str("exec \"$@\" --exefs \"Z:$EXEFS\" --link host --gfx window --log \"$NXRT_LOG\" 2>\"$DIR/work/logs/play-$STAMP.err.txt\"\n");
 
     fs::write(&script, out).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
     #[cfg(unix)]
@@ -735,9 +691,9 @@ mod tests {
         let out = write_steam_run_script(&p, &root, &[PathBuf::from("/opt/xc2_dump")]).unwrap();
         assert_eq!(out, root.join("steam-run.sh"));
         let text = fs::read_to_string(&out).unwrap();
-        assert!(text.contains("\"$@\" --exefs \"Z:$EXEFS\" --link host --gfx window"), "{text}");
-        assert!(text.contains("STEAM_COMPAT_MOUNTS=\"${STEAM_COMPAT_MOUNTS:-/opt/xc2_dump"), "{text}");
-        assert!(text.contains("build_cache.py"), "{text}");
+        assert!(text.contains("exec \"$@\" --exefs \"Z:$EXEFS\" --link host --gfx window"), "{text}");
+        assert!(text.contains("STEAM_COMPAT_MOUNTS=\"${STEAM_COMPAT_MOUNTS:+$STEAM_COMPAT_MOUNTS:}/opt/xc2_dump"), "{text}");
+        assert!(text.contains("launch.env"), "{text}");
         use std::os::unix::fs::PermissionsExt;
         assert_ne!(fs::metadata(&out).unwrap().permissions().mode() & 0o111, 0);
         let _ = fs::remove_dir_all(&root);

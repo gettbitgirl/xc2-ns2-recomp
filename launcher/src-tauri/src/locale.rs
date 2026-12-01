@@ -36,9 +36,20 @@ pub struct LocalePack {
     pub strings: BTreeMap<String, String>,
 }
 
-/// The folder the launcher reads packs from: `<launcher folder>/locales`.
+/// The folder the launcher reads packs from: `<data folder>/locales`, `<repository>/locales`, or the AppImage's bundled locales.
 pub fn locales_dir() -> PathBuf {
-    crate::exe_dir().join("locales")
+    let dir = crate::exe_dir().join("locales");
+    if dir.is_dir() {
+        return dir;
+    }
+    let repo_loc = crate::exe_dir().join("repository").join("locales");
+    if repo_loc.is_dir() {
+        return repo_loc;
+    }
+    if let Some(bundled) = crate::appdir_root().map(|r| r.join("locales")).filter(|d| d.is_dir()) {
+        return bundled;
+    }
+    dir
 }
 
 /// Every usable pack in the folder, sorted by code. The built-in languages ship inside the

@@ -51,6 +51,9 @@ struct Config {
 }
 
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    let dir = app.path().config_dir().map_err(|e| e.to_string())?.join("xc2-ns2-recomp");
+    #[cfg(not(target_os = "linux"))]
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     Ok(dir.join("launcher.json"))
@@ -61,12 +64,31 @@ fn load_config(app: &AppHandle) -> Config {
 }
 
 pub(crate) fn exe_dir() -> PathBuf {
-    // an AppImage runs from a temporary mount: the package is the folder the .AppImage file is in
     #[cfg(target_os = "linux")]
-    if let Some(d) = std::env::var_os("APPIMAGE").map(PathBuf::from).and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        return d;
+    {
+        if let Some(d) = std::env::var_os("XC2_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            return d;
+        }
+        // A standalone AppImage stores game data, saves, shader cache, and downloaded runtime/payload in one
+        // XDG data directory (~/.local/share/xc2-ns2-recomp) so the .AppImage can live anywhere (e.g. ~/Applications)
+        // and be updated with standard AppImage tools without losing data.
+        let in_appimage = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("APPDIR").is_some_and(|v| !v.is_empty());
+        if in_appimage {
+            if let Some(xdg) = xdg_data_dir() {
+                return xdg;
+            }
+        }
     }
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_data_dir() -> Option<PathBuf> {
+    if let Some(base) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        return Some(base.join("xc2-ns2-recomp"));
+    }
+    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".local").join("share").join("xc2-ns2-recomp"))
 }
 
 /// The folder a migrated package install keeps its program files in: <install root>/app (#92 phase 2). The root itself
@@ -102,22 +124,86 @@ pub(crate) fn payload_python(payload: &Path) -> Option<PathBuf> {
     linux.is_file().then_some(linux)
 }
 
+/// Bundled tools root inside a standalone Linux AppImage (`$APPDIR/usr/share/xc2-tools`).
+pub(crate) fn appdir_root() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(d) = std::env::var_os("XC2_APPDIR_TOOLS").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            if d.join("tools").is_dir() {
+                return Some(d);
+            }
+        }
+        if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            let root = appdir.join("usr").join("share").join("xc2-tools");
+            if root.join("tools").is_dir() {
+                return Some(root);
+            }
+        }
+    }
+    None
+}
+
+/// Bundled native Linux tools directory inside the AppImage (`$APPDIR/usr/share/xc2-tools/tools`).
+pub(crate) fn appdir_tools() -> Option<PathBuf> {
+    appdir_root().map(|r| r.join("tools")).filter(|t| t.join("python").join("bin").join("python3").is_file())
+}
+
+/// True when `dir` holds a usable package payload: either its own bundled Python interpreter (Windows / legacy Linux
+/// tarball) or the upstream runtime + engine payload (`runtime/xc2_rt.dll` + `engine/xc2_setup.py`, fetched by the
+/// standalone Linux AppImage).
+pub(crate) fn has_payload(dir: &Path) -> bool {
+    payload_python(dir).is_some()
+        || (dir.join("runtime").join("xc2_rt.dll").is_file() && dir.join("engine").join("xc2_setup.py").is_file())
+}
+
+/// Default save folder: `~/.local/share/xc2-ns2-recomp/save` on the standalone Linux AppImage, else `<game_dir>/save`.
+pub(crate) fn default_save_dir(game_dir: &Path) -> PathBuf {
+    if appdir_tools().is_some() {
+        exe_dir().join("save")
+    } else {
+        game_dir.join("save")
+    }
+}
+
+/// Where the release package payload (`app/`, `fonts/`, `licenses/`, `update/`) is installed.
+/// On a standalone Linux AppImage, defaults to `~/.local/share/xc2-ns2-recomp/repository` unless `cfg.repo_dir`
+/// specifies another folder.
+pub(crate) fn package_install_dir(cfg: &Config) -> PathBuf {
+    if appdir_tools().is_some() {
+        let custom = cfg.repo_dir.trim();
+        if !custom.is_empty() {
+            return PathBuf::from(custom);
+        }
+        return exe_dir().join("repository");
+    }
+    exe_dir()
+}
+
+/// True when not in package mode, or when the package payload (`runtime/xc2_rt.dll`) is installed.
+pub(crate) fn payload_ready(cfg: &Config) -> bool {
+    if package_tools().is_none() {
+        return true;
+    }
+    payload_root(&package_install_dir(cfg)).join("runtime").join("xc2_rt.dll").is_file()
+}
+
 /// The folder holding the package's payload (tools/python, runtime/, engine/, xc2/, third_party/): <install root>/app once
 /// the install has been migrated, the install root itself for an install from before that, and the checkout in a checkout.
 pub(crate) fn payload_root(root: &Path) -> PathBuf {
     let app = app_dir(root);
-    if payload_python(&app).is_some() {
+    if has_payload(&app) {
         app
     } else {
         root.to_path_buf()
     }
 }
 
-/// The release package's folder, when the launcher runs in one: the tools it carries are what makes the package
-/// portable. A checkout has no tools/python next to the exe, so this stays None there and everything below takes the
-/// build-it-here path instead. Two probes: the payload root first (a migrated install), then the install root (an install
-/// from before #92 phase 2, or a zip unpacked by hand).
-fn package_tools() -> Option<PathBuf> {
+/// The release package's tools folder, when the launcher runs in one: either bundled inside the Linux AppImage
+/// (`appdir_tools()`) or shipped alongside the payload (`<payload>/tools`).
+pub(crate) fn package_tools() -> Option<PathBuf> {
+    if let Some(t) = appdir_tools() {
+        return Some(t);
+    }
     let root = exe_dir();
     for dir in [payload_root(&root), root] {
         if payload_python(&dir).is_some() {
@@ -370,7 +456,7 @@ fn repo_of(cfg: &Config) -> Option<PathBuf> {
         // the release package: the payload root holds tools/, runtime/xc2_rt.lib and xc2/sites even when the player
         // installs game data into a separate folder (cfg.game_dir); passing cfg.game_dir as --repo would send
         // xc2_setup.py into checkout mode instead of package mode (#58). Since #92 phase 2 that root is <install>/app.
-        return Some(payload_root(&exe_dir()));
+        return Some(payload_root(&package_install_dir(cfg)));
     }
     if !cfg.repo_dir.trim().is_empty() {
         let p = PathBuf::from(cfg.repo_dir.trim());
@@ -382,6 +468,9 @@ fn repo_of(cfg: &Config) -> Option<PathBuf> {
 
 fn game_dir_of(cfg: &Config, repo: &Path) -> PathBuf {
     if cfg.game_dir.trim().is_empty() {
+        if appdir_tools().is_some() {
+            return exe_dir().join("run");
+        }
         if package_tools().is_some() {
             return exe_dir();
         }
@@ -405,7 +494,7 @@ fn paths(cfg: &Config) -> Result<setup::Paths, String> {
     let game_dir = game_dir_of(cfg, &repo);
     // the payload root: <install>/app in a package install, the install root before its first migration, the checkout in a
     // checkout. repo and app hold the same value; game_dir is always the install root (#92 phase 2).
-    let app = if package_tools().is_some() { payload_root(&exe_dir()) } else { repo.clone() };
+    let app = if package_tools().is_some() { payload_root(&package_install_dir(cfg)) } else { repo.clone() };
     Ok(setup::Paths {
         repo,
         app,
@@ -493,6 +582,7 @@ fn import_saves(app: AppHandle, path: String) -> Result<String, String> {
 
 #[derive(Serialize)]
 struct Overview {
+    install_dir: String,
     repo_dir: String,
     repo_ok: bool,
     game_dir: String,
@@ -514,10 +604,12 @@ fn save_config(app: AppHandle, config: Config) -> Result<(), String> {
 #[tauri::command]
 fn get_overview(app: AppHandle) -> Overview {
     let cfg = load_config(&app);
+    let install_dir = dump::fwd(&package_install_dir(&cfg));
     match repo_of(&cfg) {
         Some(repo) => {
             let exe = if package_tools().is_some() { game_dir_of(&cfg, &repo).join("xc2_boot.exe") } else { setup::exe_path(&repo) };
             Overview {
+                install_dir,
                 repo_dir: dump::fwd(&repo),
                 repo_ok: true,
                 game_dir: dump::fwd(&game_dir_of(&cfg, &repo)),
@@ -525,7 +617,7 @@ fn get_overview(app: AppHandle) -> Overview {
                 exe: dump::fwd(&exe),
             }
         }
-        None => Overview { repo_dir: cfg.repo_dir.clone(), repo_ok: false, game_dir: String::new(), exe: String::new(), exe_exists: false },
+        None => Overview { install_dir, repo_dir: cfg.repo_dir.clone(), repo_ok: false, game_dir: String::new(), exe: String::new(), exe_exists: false },
     }
 }
 
@@ -711,6 +803,8 @@ struct SetupStatus {
     jobs: usize,
     /// running from the release package (no build tools needed)
     package: bool,
+    /// true outside package mode, or when the downloaded runtime payload (`app/runtime/xc2_rt.dll`) is present
+    payload_ready: bool,
     /// why this PC's processor cannot run the compiled game (missing CMPXCHG16B / SSE4.2 / POPCNT), if it cannot
     cpu_problem: Option<String>,
     /// set when this processor gets the compatible build of the game code (no FMA3: cpu.rs)
@@ -728,6 +822,7 @@ async fn setup_status(app: AppHandle) -> SetupStatus {
     let log: Vec<String> = state.log.lock().unwrap().iter().cloned().collect();
     let jobs = jobs_of(&cfg);
     let package = package_tools().is_some();
+    let has_payload_ready = payload_ready(&cfg);
     let fallback_progress = progress.clone();
     let fallback_log = log.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -746,6 +841,7 @@ async fn setup_status(app: AppHandle) -> SetupStatus {
             progress,
             tools: setup::check_tools(package),
             package,
+            payload_ready: has_payload_ready,
             cpu_problem: cpu::check(),
             cpu_note: cpu::note(),
             log,
@@ -763,6 +859,7 @@ async fn setup_status(app: AppHandle) -> SetupStatus {
         log: fallback_log,
         jobs,
         package,
+        payload_ready: has_payload_ready,
         cpu_problem: cpu::check(),
         cpu_note: cpu::note(),
     })
@@ -826,7 +923,7 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>, safe_mode: Option<bool
         return Err("Setup is not finished: open Setup and press Set up.".into());
     }
     settings::ensure_play_paths(&p.game_dir, &p)?;
-    play::start(&app, &p, &exe_dir(), cfg.minimize_on_play, &cfg.runner, safe_mode.unwrap_or(false))
+    play::start(&app, &p, &package_install_dir(&cfg), cfg.minimize_on_play, &cfg.runner, safe_mode.unwrap_or(false))
 }
 
 /// Linux: whether Steam is installed and the shortcut to xc2_boot.exe exists.
@@ -868,10 +965,17 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     if steam::state(&exe).running && !close {
         return Err("Not added: Steam is still running.".into());
     }
-    let launcher_dir = exe_dir();
+    let launcher_dir = package_install_dir(&cfg);
     let game_dir = p.game_dir.clone();
     // what nxrt.ini / symlinks point the game at, for STEAM_COMPAT_MOUNTS and Flatpak Steam's sandbox
-    let mut reads = vec![p.game_dir.clone(), p.romfs.clone(), p.plain_exefs(), launcher_dir.clone()];
+    let mut reads = vec![
+        p.game_dir.clone(),
+        p.romfs.clone(),
+        p.plain_exefs(),
+        launcher_dir.clone(),
+        p.app.clone(),
+        default_save_dir(&p.game_dir),
+    ];
     reads.extend(p.dlc.clone());
     for link in [
         p.romfs.clone(),
@@ -1213,7 +1317,7 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
     let dir = game_dir_of(&cfg, &repo);
-    let payload = payload_root(&exe_dir());
+    let payload = payload_root(&package_install_dir(&cfg));
     let tools = package_tools();
     let py = payload_python(&payload)
         .or_else(|| tools.as_ref().and_then(|t| t.parent().and_then(payload_python)))
@@ -1231,6 +1335,8 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     fs::create_dir_all(&reports).map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new(&py);
     c.arg(&script).current_dir(&dir);
+    setup::host_env(&mut c);
+    setup::tools_env(&mut c);
     #[cfg(not(windows))]
     {
         if !cfg.runner.trim().is_empty() {
@@ -1252,7 +1358,6 @@ fn start_report(app: AppHandle) -> Result<String, String> {
             }
         }
     }
-    setup::host_env(&mut c);
     c.spawn().map_err(|e| format!("cannot start {}: {e}", py.display()))?;
     Ok(reports.to_string_lossy().to_string())
 }
@@ -1311,7 +1416,7 @@ fn start_update(
         *s = update::Status { state: "running".into(), phase: "download".into(), message: "Starting".into(), version: release.version.clone(), ..Default::default() };
     }
     let cfg = load_config(&app);
-    let install = exe_dir();
+    let install = package_install_dir(&cfg);
     let game_dir = repo_of(&cfg).map(|r| game_dir_of(&cfg, &r)).unwrap_or_else(|| install.clone());
     let shared = state.inner().clone();
     shared.cancel.store(false, Ordering::SeqCst);
@@ -1479,14 +1584,15 @@ fn main() {
     // #92 phase 2: a package install keeps its program files in <install>/app. An install from before that (or a zip
     // unpacked by hand) still has them flat: the engine moves them once, here, before anything reads a path. A failure
     // only logs and the launcher runs in the flat layout.
-    let layout = ensure_layout(&exe_dir());
+    let layout_root = if appdir_tools().is_some() { exe_dir().join("repository") } else { exe_dir() };
+    let layout = ensure_layout(&layout_root);
     if layout.migrated {
         eprintln!("[layout] the package's program files are in {} now ({})", crate::dump::fwd(&layout.payload), layout.note);
     } else if !layout.note.is_empty() {
         eprintln!("[layout] staying in the flat layout: {}", layout.note);
     }
     if package_tools().is_some() {
-        update::cleanup(&exe_dir());
+        update::cleanup(&layout_root);
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
