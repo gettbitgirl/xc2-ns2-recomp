@@ -6,7 +6,7 @@ You need your own dump: the ExeFS of the 3.0.1 program and its romfs. No game da
 
 ## Requirements
 
-- **Native Windows 11 x86-64** with AVX2 *(primary official release target covered by regression testing — **Windows 10 x64** and **Linux / SteamOS / Proton / Wine** receive best-effort compatibility without guaranteed full regression support; community PRs and forks adapting other environments are welcome)*
+- **Native Windows 11 x86-64** with AVX2 *(primary official release target covered by regression testing — **Windows 10 x64** and **Linux / SteamOS / Proton / Wine** (see [PROTON.md](PROTON.md)) receive best-effort compatibility without guaranteed full regression support; community PRs and forks adapting other environments are welcome)*
 - a GPU with Vulkan 1.3 (`VK_EXT_external_memory_host`)
 - 16 GB of RAM; the 3.0.1 romfs alone is 25.6 GB, and the build needs roughly as much again for the generated
   C++ and objects, so keep about 60 GB free during the build

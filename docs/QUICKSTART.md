@@ -22,6 +22,8 @@ yours, and no update touches it. The folder is self-contained in the file sense 
 `exefs`/`romfs`/`dlc` and the launcher writes `save_dir = save`, all relative to it, so moving or renaming
 it moves the game, its saves and `app/` together. It still holds your own dump; that is what makes it run.
 
+On Linux / SteamOS via Proton, see [PROTON.md](PROTON.md) for WebView2 (`protontricks`) and `STEAM_COMPAT_MOUNTS` setup.
+
 ### Play from Steam Link on Windows
 
 After setup, add `xc2-launcher.exe` to your Steam library as a
