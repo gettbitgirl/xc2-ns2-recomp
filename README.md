@@ -63,8 +63,6 @@ The release package is self-contained — no Visual Studio, Python, .NET, or Zig
 2. **Set up** — Run `xc2-launcher.exe`, select your own 3.0.1 dump (a `.nup` package or an extracted directory holding `exefs/` and `romfs/`), and click **Set up**. The launcher unpacks/links your dump, lifts and compiles `xc2_boot.exe`, translates all game shaders to SPIR-V, and runs a short headless prefill pass.
 3. **Play** — Click **Play**. On the very first boot per GPU driver, Vulkan compiles its pipeline cache briefly before entering the title screen.
 
-> On Linux / SteamOS (Proton), see [docs/PROTON.md](docs/PROTON.md) for WebView2 (`protontricks`) and `STEAM_COMPAT_MOUNTS` setup.
-
 <details>
 <summary><strong>What you must supply, save locations, in-game hotkeys &amp; bug reports</strong></summary>
 
@@ -124,7 +122,7 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 
 | Category | Documents |
 |---|---|
-| **Getting Started** | [QUICKSTART.md](docs/QUICKSTART.md) · [PROTON.md](docs/PROTON.md) · [COMPATIBILITY.md](docs/COMPATIBILITY.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [SETTINGS.md](docs/SETTINGS.md) |
+| **Getting Started** | [QUICKSTART.md](docs/QUICKSTART.md) · [COMPATIBILITY.md](docs/COMPATIBILITY.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [SETTINGS.md](docs/SETTINGS.md) |
 | **Building & Internals** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md) |
 | **Governance & History** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) |
 
@@ -213,8 +211,6 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 2. **首次初始化（Set up）**：运行 `xc2-launcher.exe`，选择你自己合法提取的 3.0.1 游戏副本（`.nup` 整包，或已解包的 `exefs/` + `romfs/` 目录），点击 **Set up**。工具会自动完成文件挂载、C++ 代码举升与原生编译、全量着色器 SPIR-V 翻译以及首帧无头预热。
 3. **开始游玩（Play）**：初始化完成后点击 **Play**。更换显卡驱动后的首次启动会短暂编译一次 GPU 管线，随后即可进入标题画面。
 
-> 在 Linux / SteamOS（Proton）下运行，请先参阅 [docs/PROTON.md](docs/PROTON.md) 完成 WebView2（`protontricks`）与 `STEAM_COMPAT_MOUNTS` 配置。
-
 <details>
 <summary><strong>自备清单、存档位置、游戏内快捷键与反馈报告方法（点击展开）</strong></summary>
 
@@ -274,7 +270,7 @@ ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模
 
 | 分类 | 文档列表 |
 |---|---|
-| **使用与排查** | [QUICKSTART.md](docs/QUICKSTART.md) · [PROTON.md](docs/PROTON.md) · [COMPATIBILITY.md](docs/COMPATIBILITY.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [SETTINGS.md](docs/SETTINGS.md) |
+| **使用与排查** | [QUICKSTART.md](docs/QUICKSTART.md) · [COMPATIBILITY.md](docs/COMPATIBILITY.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [SETTINGS.md](docs/SETTINGS.md) |
 | **构建与架构** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md#中文) |
 | **规范与里程碑** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) |
 
