@@ -215,6 +215,47 @@ Need (Join-Path $Zig 'zig.exe') 'zig.exe'
 CopyTree $Zig (Join-Path $Out 'tools\build\zig')
 Say ("zig           {0:N1} MB" -f (Size (Join-Path $Out 'tools\build\zig')))
 
+# Prebuild Zig's MinGW-w64 CRT and Windows import libraries into tools\build\zig\crt so Wine/Proton installs
+# can compile and link directly via zig -cc1 + lld-link without hitting Zig's NtLockFile cache lock.
+$zigPkg = Join-Path $Out 'tools\build\zig\zig.exe'
+$crtOut = Join-Path $Out 'tools\build\zig\crt'
+$crtTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("xc2-zig-crt-" + [guid]::NewGuid().ToString('N'))
+$prevGlobal = $env:ZIG_GLOBAL_CACHE_DIR
+$prevLocal = $env:ZIG_LOCAL_CACHE_DIR
+try {
+    $tmpGlobal = Join-Path $crtTmp 'global'
+    $tmpLocal = Join-Path $crtTmp 'local'
+    New-Item -ItemType Directory -Force $tmpGlobal, $tmpLocal, $crtOut | Out-Null
+    $dummyCpp = Join-Path $crtTmp 'dummy.cpp'
+    $dummyExe = Join-Path $crtTmp 'dummy.exe'
+    @(
+        '#include <cmath>'
+        '#include <cstdio>'
+        'int main() { volatile char buf[8192]; buf[0] = 0; std::fprintf(stderr, ""); return (int)std::sqrt(4.0) - 2; }'
+    ) | Set-Content -LiteralPath $dummyCpp -Encoding ascii
+    $env:ZIG_GLOBAL_CACHE_DIR = $tmpGlobal
+    $env:ZIG_LOCAL_CACHE_DIR = $tmpLocal
+    & $zigPkg c++ -target x86_64-windows-gnu -O1 -w -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off -fno-math-errno -fno-threadsafe-statics $dummyCpp -o $dummyExe
+    if ($LASTEXITCODE -ne 0) { throw ("zig crt prebuild failed ($LASTEXITCODE)") }
+    $crtPattern = '^(crt2|libmingw32|mingw32|libmingwex|mingwex|libucrt|ucrt|ucrtbase|libkernel32|kernel32|libcompiler_rt|compiler_rt|libmsvcrt|msvcrt)$'
+    $crtFiles = Get-ChildItem -LiteralPath (Join-Path $tmpGlobal 'o') -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Extension -in '.o', '.obj', '.a', '.lib' -and $_.BaseName -match $crtPattern
+    }
+    foreach ($f in $crtFiles) {
+        $dst = Join-Path $crtOut $f.Name
+        if (-not (Test-Path -LiteralPath $dst)) { Copy-Item -LiteralPath $f.FullName -Destination $dst -Force }
+    }
+    if (-not (Get-ChildItem -LiteralPath $crtOut -Filter 'crt2.*' -File -ErrorAction SilentlyContinue)) {
+        throw "zig crt prebuild produced no crt2 object in $crtOut"
+    }
+    $crtCount = @(Get-ChildItem -LiteralPath $crtOut -File).Count
+    Say ("zig crt       {0:N1} MB  ({1} prebuilt CRT files for Wine/Proton fallback)" -f (Size $crtOut), $crtCount)
+} finally {
+    if ($null -ne $prevGlobal) { $env:ZIG_GLOBAL_CACHE_DIR = $prevGlobal } else { Remove-Item Env:\ZIG_GLOBAL_CACHE_DIR -ErrorAction SilentlyContinue }
+    if ($null -ne $prevLocal) { $env:ZIG_LOCAL_CACHE_DIR = $prevLocal } else { Remove-Item Env:\ZIG_LOCAL_CACHE_DIR -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $crtTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # --- 3b. what this folder is, so a player who unzips it has somewhere to start --------------------------------
 Copy-Item (Join-Path $PSScriptRoot 'PACKAGE-README.txt') (Join-Path $Out 'README.txt') -Force
 $notes = ''

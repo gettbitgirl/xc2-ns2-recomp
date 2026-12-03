@@ -131,6 +131,8 @@ if ($Mode -eq 'package') {
     # names, which is still readable enough to search, so a package without it is not broken.
     if (Test-Path -LiteralPath (Join-Path $Path (P 'tools\cxxfilt\llvm-cxxfilt.exe'))) { Ok 'tools\cxxfilt\llvm-cxxfilt.exe' }
     else { Write-Host '  note  no tools\cxxfilt\llvm-cxxfilt.exe: the setup will write mangled guest names' }
+    if (Test-Path -LiteralPath (Join-Path $Path (P 'tools\build\zig\crt'))) { Ok 'tools\build\zig\crt (prebuilt CRT for Wine/Proton)' }
+    else { Write-Host '  note  no tools\build\zig\crt: Wine/Proton link fallback will be unavailable' }
 } elseif (Test-Path -LiteralPath (Join-Path $Path (P 'runtime\avcodec-63.dll'))) {
     # An install made from a package that carries them must have them beside the exe: that is where Windows looks,
     # and an in-place upgrade used to leave them behind (0xC0000135, issue #2).
