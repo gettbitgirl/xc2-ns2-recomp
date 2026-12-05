@@ -10,6 +10,28 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
+ZIG_017_CRT_FILES = (
+    "crt2.obj",
+    "compiler_rt.lib",
+    "kernel32.lib",
+    "libmingw32.lib",
+    "api-ms-win-crt-conio-l1-1-0.lib",
+    "api-ms-win-crt-convert-l1-1-0.lib",
+    "api-ms-win-crt-environment-l1-1-0.lib",
+    "api-ms-win-crt-filesystem-l1-1-0.lib",
+    "api-ms-win-crt-heap-l1-1-0.lib",
+    "api-ms-win-crt-locale-l1-1-0.lib",
+    "api-ms-win-crt-math-l1-1-0.lib",
+    "api-ms-win-crt-multibyte-l1-1-0.lib",
+    "api-ms-win-crt-private-l1-1-0.lib",
+    "api-ms-win-crt-process-l1-1-0.lib",
+    "api-ms-win-crt-runtime-l1-1-0.lib",
+    "api-ms-win-crt-stdio-l1-1-0.lib",
+    "api-ms-win-crt-string-l1-1-0.lib",
+    "api-ms-win-crt-time-l1-1-0.lib",
+    "api-ms-win-crt-utility-l1-1-0.lib",
+)
+
 
 def load_setup():
     spec = importlib.util.spec_from_file_location("xc2_setup", ROOT / "tools" / "setup" / "xc2_setup.py")
@@ -38,14 +60,22 @@ class WineLinkFallbackTest(unittest.TestCase):
         (crt / "README.txt").write_text("ignore", encoding="utf-8")
         (crt / "ucrtbase.def").write_text("EXPORTS\n", encoding="utf-8")
         self.assertIsNone(self.setup._zig_prebuilt_crt(self.zig))
+        # Missing crt2 object is incomplete.
+        (crt / "kernel32.lib").write_bytes(b"k32")
+        self.assertIsNone(self.setup._zig_prebuilt_crt(self.zig))
+        # crt2 object without any CRT/import archive is also incomplete.
+        (crt / "kernel32.lib").unlink()
+        (crt / "crt2.obj").write_bytes(b"crt2")
+        self.assertIsNone(self.setup._zig_prebuilt_crt(self.zig))
 
     def test_zig_prebuilt_crt_orders_objects_before_archives(self):
         crt = self.zig_dir / "crt"
         crt.mkdir()
-        for name in ("libucrt.a", "kernel32.lib", "crt2.obj", "libmingw32.a", "ignore.txt"):
+        for name in (*ZIG_017_CRT_FILES, "ignore.txt"):
             (crt / name).write_bytes(b"x")
         got = self.setup._zig_prebuilt_crt(self.zig)
-        self.assertEqual([p.name for p in got], ["crt2.obj", "kernel32.lib", "libmingw32.a", "libucrt.a"])
+        expected = ["crt2.obj"] + sorted(n for n in ZIG_017_CRT_FILES if n != "crt2.obj")
+        self.assertEqual([p.name for p in got], expected)
 
     def test_cc1_base_flags_cpu_features_and_isystem(self):
         fma_flags = self.setup._cc1_base_flags(self.zig, "x86_64+cx16+fma")
@@ -90,9 +120,8 @@ class WineLinkFallbackTest(unittest.TestCase):
         if with_crt:
             crt = self.zig_dir / "crt"
             crt.mkdir(exist_ok=True)
-            (crt / "crt2.obj").write_bytes(b"crt2")
-            (crt / "libmingw32.a").write_bytes(b"m32")
-            (crt / "ucrt.lib").write_bytes(b"ucrt")
+            for name in ZIG_017_CRT_FILES:
+                (crt / name).write_bytes(b"crt")
         return repo, install, rtlib
 
     def test_step_link_package_uses_lld_link_under_wine_with_crt(self):
@@ -120,8 +149,9 @@ class WineLinkFallbackTest(unittest.TestCase):
         link_cmd = cmds[1]
         self.assertEqual(link_cmd[1:3], ["lld-link", "-lldmingw"])
         crt_pos = [i for i, tok in enumerate(link_cmd) if tok.endswith("crt2.obj")][0]
-        ucrt_pos = [i for i, tok in enumerate(link_cmd) if tok.endswith("ucrt.lib")][0]
-        self.assertLess(crt_pos, ucrt_pos)
+        for lib_name in ("api-ms-win-crt-runtime-l1-1-0.lib", "compiler_rt.lib", "kernel32.lib", "libmingw32.lib"):
+            lib_pos = [i for i, tok in enumerate(link_cmd) if tok.endswith(lib_name)][0]
+            self.assertLess(crt_pos, lib_pos)
 
     def test_step_link_package_uses_zig_cpp_when_not_under_wine(self):
         repo, install, rtlib = self._prepare_link_tree(with_crt=True)

@@ -1746,10 +1746,10 @@ def _zig_prebuilt_crt(zig):
     if not crt_dir.is_dir():
         return None
     files = [p for p in sorted(crt_dir.iterdir()) if p.is_file() and p.suffix.lower() in (".o", ".obj", ".a", ".lib")]
-    if not files:
-        return None
     objs = [p for p in files if p.suffix.lower() in (".o", ".obj")]
     libs = [p for p in files if p.suffix.lower() in (".a", ".lib")]
+    if not any(p.stem.lower() == "crt2" for p in objs) or not libs:
+        return None
     return objs + libs
 
 
